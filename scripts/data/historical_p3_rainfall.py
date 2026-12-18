@@ -120,6 +120,13 @@ def verify_steps(event, selected, rows, frames, audit):
                 and row["assumption"] == event["assumption"], "invalid step index, relative clock or source label")
 
 
+def archive_input(root, manifest_path, name):
+    replay = root/"data/rainfall/temporal_replay"
+    if manifest_path.parent.parent == replay and name.startswith("data/rainfall/mapped/"):
+        return below(replay/"mapped_inputs"/manifest_path.parent.name, name.removeprefix("data/rainfall/mapped/"))
+    return below(root, name)
+
+
 def load_event(root, manifest_path, event_id, config_path):
     root, manifest_path = root.resolve(), manifest_path.resolve()
     files = VerifiedFiles()
@@ -135,7 +142,7 @@ def load_event(root, manifest_path, event_id, config_path):
         return files.check(path, bundle["output_sha256"][name])
 
     def input_path(name):
-        return files.check(below(root, name), bundle["input_sha256"][name])
+        return files.check(archive_input(root, manifest_path, name), bundle["input_sha256"][name])
 
     configs = read(input_path("config/rainfall_events.json"))["temporal_processing"]
     candidates = [e for e in configs["events"] if e["id"] == event_id]
@@ -202,7 +209,7 @@ def load_event(root, manifest_path, event_id, config_path):
     for interval in event["intervals"]:
         name = interval["coverage_raster"]
         coverage = frames[interval["timestamp_utc"]]["measurements"]["derived_depth"]["coverage"]
-        require(below(root, name) == below(spatial_path.parent, coverage), "unexpected coverage reference")
+        require(input_path(name) == below(spatial_path.parent, coverage), "unexpected coverage reference")
         if name not in areas:
             path = files.check(input_path(name), spatial["output_sha256"][coverage])
             areas[name] = read_coverage(path, grid)
@@ -231,7 +238,8 @@ def load_event(root, manifest_path, event_id, config_path):
                 "relative_start_seconds","relative_end_seconds","first_label_utc","last_label_utc","clock",
                 "absolute_interval_status","interval_start_utc","interval_end_utc","source_observations","generated_steps",
                 "allocated_volume_m3","source_volume_m3","mapped_manifest","mapped_manifest_sha256","rate_measurement_period")}
-    metadata.update(mode="historical_observation_derived", temporal_manifest=manifest_path.relative_to(root).as_posix(),
+    metadata.update(mode="historical_observation_derived", mapped_manifest=spatial_path.relative_to(root).as_posix(),
+                    temporal_manifest=manifest_path.relative_to(root).as_posix(),
                     temporal_manifest_sha256=digest, event_manifest=event_path.relative_to(root).as_posix(),
                     step_index=index.relative_to(root).as_posix(), allocated_raster=raster.relative_to(root).as_posix(),
                     native_resolution_m=sorted({r["native_resolution_m"] for i in event["intervals"]

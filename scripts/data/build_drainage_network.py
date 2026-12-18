@@ -13,16 +13,19 @@ import hashlib
 import html
 import json
 import math
+import re
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict, deque
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 
 import numpy as np
 import rasterio
 from rasterio.warp import transform as project_points
+from run_manifest import simulation_run, validation_results
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -52,7 +55,7 @@ WORKING_CRS = "EPSG:32643"
 PUBLIC_CRS = "EPSG:4326"
 SNAP_TOLERANCE_M = 5.0
 CONNECTION_MAX_DISTANCE_M = 600.0
-SCRIPT_VERSION = "p4-drainage-network-1.0.0"
+SCRIPT_VERSION = "p4-drainage-network-1.1.0"
 
 KML_NS = "{http://www.opengis.net/kml/2.2}"
 
@@ -92,6 +95,15 @@ def tag(tags: dict, key: str, default: str = "") -> str:
     if isinstance(value, list):
         return ";".join(str(item) for item in value)
     return str(value)
+
+
+def dimension_metres(value):
+    """Only publish a metric section value when the source gives the unit."""
+    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(mm|cm|m)\s*", str(value), re.IGNORECASE)
+    if not match:
+        return None
+    amount, unit = match.groups()
+    return float(amount) * {"m": 1., "cm": .01, "mm": .001}[unit.lower()]
 
 
 def overpass_query(area_bbox: tuple[float, float, float, float]) -> str:
@@ -357,8 +369,8 @@ def build_network(area: dict, osm_payload: dict) -> tuple[list[dict], list[dict]
             "direction_status": "explicit_but_hydraulically_unverified",
             "length_m": line_length_m(coords),
             "slope": None,
-            "diameter_m": parse_float(raw_fields.get("diameter")),
-            "width_m": parse_float(raw_fields.get("width")),
+            "diameter_m": dimension_metres(raw_fields.get("diameter")),
+            "width_m": dimension_metres(raw_fields.get("width")),
             "capacity_m3s": None,
             "invert_elevation_m": None,
             "geometry": coords,
@@ -384,7 +396,8 @@ def build_network(area: dict, osm_payload: dict) -> tuple[list[dict], list[dict]
             node["ground_elevation_m"] = sample_elevation(dem, node["lon"], node["lat"])
             node["invert_elevation_m"] = None
             node["capacity_m3s"] = None
-            node["x_m"], node["y_m"] = project([node["lon"]], [node["lat"]])
+            xs, ys = project([node["lon"]], [node["lat"]])
+            node["x_m"], node["y_m"] = xs[0], ys[0]
             node["source_ids"] = sorted(set(node["source_ids"]))
             node["metadata"] = node.get("metadata", {})
 
@@ -565,6 +578,38 @@ def connected_components(nodes: list[dict], links: list[dict]) -> list[list[str]
     return sorted(components, key=lambda component: component[0])
 
 
+def validate_collections(area, node_collection, link_collection, connections=()):
+    """Validate the serialized P4 inputs before indexing identifiers for SWMM."""
+    def features(collection, geometry_type, key):
+        if (collection.get("type") != "FeatureCollection" or
+                collection.get("crs", {}).get("properties", {}).get("name") != PUBLIC_CRS):
+            raise ValueError(f"{key} collection requires {PUBLIC_CRS}")
+        for feature in collection["features"]:
+            props = feature["properties"]
+            identifier = props.get(key)
+            if (feature.get("type") != "Feature" or identifier != feature.get("id")
+                    or not isinstance(identifier, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,31}", identifier)):
+                raise ValueError(f"Inconsistent or unsupported {key}: {identifier!r}")
+            geom = feature.get("geometry") or {}
+            coords = geom.get("coordinates")
+            points = [coords] if geometry_type == "Point" else coords
+            if (geom.get("type") != geometry_type or not isinstance(points, list) or not points
+                    or not all(isinstance(p, (list, tuple)) and len(p) == 2
+                               and all(type(v) in (int, float) and math.isfinite(v) for v in p)
+                               for p in points)):
+                raise ValueError(f"Invalid {geometry_type} geometry for {identifier}")
+            if props.get("geometry_crs", PUBLIC_CRS) != PUBLIC_CRS:
+                raise ValueError(f"Inconsistent geometry CRS for {identifier}")
+            yield props, coords
+
+    nodes = [dict(p, lon=c[0], lat=c[1]) for p, c in features(node_collection, "Point", "node_id")]
+    links = [dict(p, geometry=c) for p, c in features(link_collection, "LineString", "link_id")]
+    report = validate_network(area, nodes, links, connections)
+    if report["test_status"] != "PASS":
+        raise ValueError(f"Invalid P4 drainage network: {json.dumps(report)}")
+    return report
+
+
 def validate_network(area: dict, nodes: list[dict], links: list[dict], connections: list[dict]) -> dict:
     area_bbox = bbox(area)
     node_ids = [node["node_id"] for node in nodes]
@@ -577,8 +622,57 @@ def validate_network(area: dict, nodes: list[dict], links: list[dict], connectio
     invalid_geometry = [link["link_id"] for link in links if len(link["geometry"]) < 2 or any(not point_in_bbox(lon, lat, area_bbox) for lon, lat in link["geometry"])]
     invalid_direction = [link["link_id"] for link in links if link["direction"] not in {"forward_geometry_order"}]
     nodes_outside_bbox = [node["node_id"] for node in nodes if not point_in_bbox(node["lon"], node["lat"], area_bbox)]
-    connection_errors = [item["connection_id"] for item in connections if item["drainage_node_id"] not in node_set]
-    components = connected_components(nodes, links)
+    connection_errors = [item["connection_id"] for item in connections if item["drainage_node_id"] not in node_set
+                         or item.get("status") != "candidate_only_no_transfer_simulated"]
+    indexed_nodes = {node["node_id"]: node for node in nodes}
+    valid_references = [link for link in links if link["link_id"] not in invalid_links]
+    components = connected_components(nodes, valid_references)
+    endpoint_errors, length_errors, hydraulic_errors = [], [], []
+    ground_slopes, invert_slopes = {}, {}
+    for node in nodes:
+        if not point_in_bbox(node["lon"], node["lat"], area_bbox):
+            continue
+        xs, ys = project([node["lon"]], [node["lat"]])
+        for key, expected in (("x_m", xs[0]), ("y_m", ys[0])):
+            value = node.get(key)
+            # Published P4 1.0 stores some single-point transforms as one-element arrays.
+            if isinstance(value, list) and len(value) == 1:
+                value = value[0]
+            if type(value) not in (float, int) or not math.isclose(value, expected, abs_tol=0.01, rel_tol=0):
+                hydraulic_errors.append(f"{node['node_id']}.{key}")
+        ground, invert = node.get("ground_elevation_m"), node.get("invert_elevation_m")
+        if (any(value is not None and (type(value) not in (float, int) or not math.isfinite(value))
+                for value in (ground, invert))
+                or (ground is not None and invert is not None and invert > ground)):
+            hydraulic_errors.append(node["node_id"])
+    for link in valid_references:
+        key = link["link_id"]
+        if key in invalid_geometry:
+            continue
+        coords = link["geometry"]
+        length = line_length_m(coords)
+        stated = link.get("length_m")
+        if (type(stated) not in (float, int) or length <= 0 or stated <= 0
+                or not math.isclose(stated, length, abs_tol=0.01, rel_tol=1e-6)):
+            length_errors.append(key)
+            continue
+        ends = [indexed_nodes[link[field]] for field in ("from_node", "to_node")]
+        if any(distance_m(point, (node["lon"], node["lat"])) > SNAP_TOLERANCE_M
+               for point, node in zip((coords[0], coords[-1]), ends)):
+            endpoint_errors.append(key)
+        for field in ("diameter_m", "width_m", "roughness_manning_n", "capacity_m3s", "slope", "invert_elevation_m"):
+            value = link.get(field)
+            if value is not None and (type(value) not in (int, float) or not math.isfinite(value)
+                                      or (field not in ("slope", "invert_elevation_m") and value <= 0)):
+                hydraulic_errors.append(f"{key}.{field}")
+        for field, slopes in (("ground_elevation_m", ground_slopes), ("invert_elevation_m", invert_slopes)):
+            start, end = (n.get(field) for n in ends)
+            if all(type(v) in (int, float) and math.isfinite(v) for v in (start, end)):
+                slopes[key] = (start - end) / length
+        if any(n["source"] == "terrain_inferred" for n in ends):
+            hydraulic_errors.append(f"{key}: terrain candidate endpoint")
+        if not link.get("source_id") or link.get("direction_status") != "explicit_but_hydraulically_unverified":
+            hydraulic_errors.append(f"{key}: missing source or unsupported hydraulic direction evidence")
     degree = Counter()
     for link in links:
         degree[link["from_node"]] += 1
@@ -586,13 +680,14 @@ def validate_network(area: dict, nodes: list[dict], links: list[dict], connectio
     orphan_nodes = sorted(node["node_id"] for node in nodes if degree[node["node_id"]] == 0)
     source_counts = Counter(node["source"] for node in nodes)
     link_source_counts = Counter(link["source"] for link in links)
-    missing = {field: sum(1 for link in links if link.get(field) is None) for field in ("slope", "diameter_m", "capacity_m3s", "invert_elevation_m")}
+    missing = {field: sum(1 for link in links if link.get(field) is None)
+               for field in ("slope", "diameter_m", "width_m", "roughness_manning_n", "capacity_m3s", "invert_elevation_m")}
     missing["node_invert_elevation_m"] = sum(1 for node in nodes if node.get("invert_elevation_m") is None)
     ground_valid = sum(1 for node in nodes if node.get("ground_elevation_m") is not None)
     checks = {
         "all_link_references_valid": not invalid_links,
-        "unique_node_identifiers": not duplicate_node_ids,
-        "unique_link_identifiers": not duplicate_link_ids,
+        "unique_node_identifiers": len({key.casefold() for key in node_ids}) == len(node_ids),
+        "unique_link_identifiers": len({key.casefold() for key in link_ids}) == len(link_ids),
         "no_unintended_self_loops": not self_loops,
         "link_geometry_valid_and_inside_bbox": not invalid_geometry,
         "link_direction_values_valid": not invalid_direction,
@@ -600,7 +695,11 @@ def validate_network(area: dict, nodes: list[dict], links: list[dict], connectio
         "surface_connection_references_valid": not connection_errors,
         "all_nodes_have_provenance": all(bool(node.get("source")) for node in nodes),
         "all_links_have_provenance": all(bool(link.get("source")) for link in links),
-        "all_ground_elevations_sampled_or_explicitly_missing": ground_valid == len(nodes),
+        "endpoint_alignment": not endpoint_errors,
+        "metric_lengths": not length_errors,
+        "valid_available_hydraulics": not hydraulic_errors,
+        "canonical_crs": area.get("crs") == PUBLIC_CRS,
+        "nonempty_network": bool(nodes and links),
     }
     return {
         "test_status": "PASS" if all(checks.values()) else "FAIL",
@@ -614,6 +713,18 @@ def validate_network(area: dict, nodes: list[dict], links: list[dict], connectio
         "link_source_counts": dict(sorted(link_source_counts.items())),
         "connected_components": {"count": len(components), "sizes": [len(component) for component in components], "members": components},
         "orphan_nodes": orphan_nodes,
+        "degree_one_nodes": sorted(n for n, count in degree.items() if count == 1),
+        "isolated_link_ids": [link["link_id"] for link in valid_references
+                              if degree[link["from_node"]] == degree[link["to_node"]] == 1],
+        "endpoint_errors": endpoint_errors,
+        "length_errors": length_errors,
+        "hydraulic_errors": hydraulic_errors,
+        "ground_gradient_in_geometry_order_m_m": ground_slopes,
+        "node_invert_gradient_m_m": invert_slopes,
+        "direction_evidence": "Source digitizing order. DEM ground gradient is derived terrain information.",
+        "outfall_candidates": [n["node_id"] for n in nodes if n.get("status") == "outfall_candidate"],
+        "receiving_water_connection": None,
+        "hydraulic_confidence": "Unverified. Mapped alignment, endpoint snaps and terrain candidates lack field confirmation.",
         "unresolved_attributes": missing,
         "ground_elevation_sampled_nodes": ground_valid,
         "invalid_link_references": invalid_links,
@@ -629,9 +740,33 @@ def validate_network(area: dict, nodes: list[dict], links: list[dict], connectio
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--validate-only", action="store_true", help="Audit existing P4 files in a new run directory")
     parser.add_argument("--force-download", action="store_true", help="refresh the preserved OSM Overpass raw file")
     args = parser.parse_args()
     area = load_json(AREA_PATH)
+    if args.validate_only:
+        inputs = [NODES_GEOJSON, LINKS_GEOJSON, CONNECTIONS_GEOJSON, METADATA_PATH, GOVERNMENT_KML, OSM_RAW]
+        run_id = str(uuid4())
+        folder = ROOT / "data/runs" / run_id / "validation"
+        with simulation_run(ROOT, "P4", inputs, [folder], [AREA_PATH], run_id=run_id) as manifest:
+            node_collection, link_collection = load_json(NODES_GEOJSON), load_json(LINKS_GEOJSON)
+            report = validate_collections(area, node_collection, link_collection,
+                                          [f["properties"] for f in load_json(CONNECTIONS_GEOJSON)["features"]])
+            source_hashes = load_json(METADATA_PATH)["raw_source_sha256"]
+            if source_hashes != {"government_kml": sha256(GOVERNMENT_KML), "osm_overpass_json": sha256(OSM_RAW)}:
+                raise ValueError("P4 raw source hashes differ from the published metadata")
+            folder.mkdir()
+            for feature in node_collection["features"]:
+                props = feature["properties"]
+                for key in ("x_m", "y_m"):
+                    if isinstance(props[key], list):
+                        props[key] = props[key][0]
+            for filename, collection in ((NODES_GEOJSON.name, node_collection), (LINKS_GEOJSON.name, link_collection)):
+                (folder / filename).write_text(json.dumps(collection, indent=2, allow_nan=False), encoding="utf-8")
+            (folder / "p4_validation.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+            validation_results(manifest, report["checks"])
+        print(folder / "p4_validation.json")
+        return
     if area.get("crs") != PUBLIC_CRS:
         raise ValueError("The canonical study area must remain EPSG:4326")
     if not GOVERNMENT_KML.exists():
@@ -643,12 +778,14 @@ def main() -> None:
     nodes, links, connections, acquisition_counts = build_network(area, osm_payload)
     acquisition_counts["government_clipped_link_count"] = sum(1 for link in links if link["source"] == "government_dataset")
     acquisition_counts["osm_clipped_link_count"] = sum(1 for link in links if link["source"] == "observed_osm")
+    validation = validate_network(area, nodes, links, connections)
+    if validation["test_status"] != "PASS":
+        raise ValueError(f"Invalid P4 drainage network: {json.dumps(validation)}")
     write_geojson(NODES_GEOJSON, "bellandur_drainage_nodes", node_features(nodes))
     write_geojson(LINKS_GEOJSON, "bellandur_drainage_links", link_features(links))
     write_geojson(CONNECTIONS_GEOJSON, "bellandur_surface_drainage_connections", connection_features(connections))
     write_graphml(nodes, links)
     build_preview(nodes, links, connections)
-    validation = validate_network(area, nodes, links, connections)
     METADATA_DIR.mkdir(parents=True, exist_ok=True)
     VALIDATION_DIR.mkdir(parents=True, exist_ok=True)
     metadata = {

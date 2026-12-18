@@ -8,7 +8,8 @@ import json
 import math
 from pathlib import Path
 import sys
-from tempfile import TemporaryDirectory
+from shutil import copyfile, rmtree
+from uuid import uuid4
 
 import numpy as np
 import rasterio
@@ -265,13 +266,63 @@ def build(directory):
         "output_sha256": {p.relative_to(directory).as_posix(): checksum(p) for p in sorted(directory.rglob("*")) if p.is_file()}})
 
 
-def publish(output_root):
+def verify_snapshot(folder, manifest_digest):
+    if checksum(folder/"manifest.json") != manifest_digest:
+        raise ValueError("Temporal manifest checksum mismatch")
+    record = read(folder/"manifest.json")
+    expected = record["output_sha256"]
+    actual = {p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file()}
+    if record["status"] != "complete" or actual != set(expected) | {"manifest.json"}:
+        raise ValueError("Incomplete temporal archive or unexpected files")
+    for name, digest in expected.items():
+        path = folder/name
+        if not path.resolve().is_relative_to(folder.resolve()) or checksum(path) != digest:
+            raise ValueError(f"Invalid temporal archive member: {name}")
+
+
+def publish(output_root, copy_from=None):
     """Expose the complete archive in a single atomic pointer update."""
     output_root.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix=".building-", dir=output_root) as tmp:
-        stage = Path(tmp)/"products"
+    # Python 3.13 creates temporary directories with a private DACL on
+    # Windows. Renaming their children keeps that ACL on published products.
+    tmp = output_root / f".building-{uuid4()}"
+    tmp.mkdir()
+    try:
+        stage = tmp/"products"
         stage.mkdir()
-        build(stage)
+        if copy_from is None:
+            build(stage)
+        else:
+            source = copy_from.resolve()
+            digest = checksum(source/"manifest.json")
+            if source.name != digest[:16] or output_root.resolve().is_relative_to(source.parent):
+                raise ValueError("Copy requires a content-addressed source and a separate publication root")
+            verify_snapshot(source, digest)
+            for path in source.rglob("*"):
+                if path.is_file():
+                    destination = stage/path.relative_to(source)
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    copyfile(path, destination)
+            verify_snapshot(stage, digest)
+            # Preserve the mapped snapshots' relative layout for event coverage checks.
+            mapped = output_root/"mapped_inputs"/source.name
+            mapped.parent.mkdir(exist_ok=True)
+            mapped_stage = tmp/"mapped"
+            mapped_stage.mkdir()
+            for name, expected in read(stage/"manifest.json")["input_sha256"].items():
+                if not name.startswith("data/rainfall/mapped/"):
+                    continue
+                original = (ROOT/name).resolve()
+                if not original.is_relative_to((RAINFALL/"mapped").resolve()) or checksum(original) != expected:
+                    raise ValueError(f"Invalid mapped source: {name}")
+                relative = original.relative_to(RAINFALL/"mapped")
+                target = mapped_stage/relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                copyfile(original, target)
+                if checksum(target) != expected or (mapped.exists() and checksum(mapped/relative) != expected):
+                    raise ValueError(f"Mapped replay checksum mismatch: {name}")
+            if not mapped.exists():
+                mapped_stage.rename(mapped)
         digest = checksum(stage/"manifest.json")
         destination = output_root / digest[:16]
         try:
@@ -279,19 +330,21 @@ def publish(output_root):
         except OSError:
             if not destination.is_dir() or checksum(destination/"manifest.json") != digest:
                 raise
-            for name, expected in read(stage/"manifest.json")["output_sha256"].items():
-                if checksum(destination/name) != expected:
-                    raise ValueError(f"published temporal product checksum mismatch for {name}")
-        pointer = Path(tmp)/"latest.json"
+            verify_snapshot(destination, digest)
+        pointer = tmp/"latest.json"
         write(pointer, {"manifest": f"{destination.name}/manifest.json", "manifest_sha256": digest})
         pointer.replace(output_root/"latest.json")
+    finally:
+        rmtree(tmp)
     return destination
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.parse_args()
-    print(publish(RAINFALL/"temporal") / "manifest.json")
+    parser.add_argument("--copy-from", type=Path, help="Republish a complete immutable snapshot under temporal_replay")
+    args = parser.parse_args()
+    root = RAINFALL / ("temporal_replay" if args.copy_from else "temporal")
+    print(publish(root, args.copy_from) / "manifest.json")
 
 
 if __name__ == "__main__":

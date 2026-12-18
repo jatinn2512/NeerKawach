@@ -9,8 +9,7 @@ surface-to-drainage transfer, surcharge, overflow, SWMM, or PySWMM.
 The builder reads `config/study_area.json` and does not contain a second
 coordinate definition. Public GeoJSON uses `EPSG:4326`; metric coordinates and
 length calculations use the P3 working CRS, `EPSG:32643`. Drainage endpoints
-are snapped within 5 m separately by source to avoid silently merging
-independently mapped features.
+use a source-specific 5 m quantization grid. The audit checks the actual distance from each line endpoint to its referenced node against the 5 m tolerance.
 
 ## Sources investigated and used
 
@@ -108,7 +107,7 @@ association candidates are intentionally not drainage links. All graph and
 schema checks pass, all 91 node ground elevations have valid DEM samples, and
 all 91 invert elevations remain unresolved/null.
 
-## Limitations and exact next phase
+## Hydraulic evidence
 
 The KML and OSM layers do not provide a complete, surveyed underground network
 for this prototype extent. Mapped geometry may be incomplete, stale, or
@@ -116,4 +115,6 @@ classified differently from engineered stormwater infrastructure. Line order
 is not verified hydraulic direction. The network has no calibrated roughness,
 invert survey, diameter inventory, capacity, or observed hydraulic state.
 
-The exact next phase is **P5 — EPA SWMM / PySWMM Hydraulic Simulation**.
+Run `python scripts/data/build_drainage_network.py --validate-only` to validate the published network and write a new snapshot under `data/runs/<UUID>/validation`. The run manifest hashes the canonical area, sources, processed inputs, validation report and metric-coordinate-normalized node and link GeoJSON. P5 accepts this UUID through `--p4-run`.
+
+The audit reports degree-one nodes, isolated links, source-order ground gradients and available node-invert gradients. Distances use EPSG:32643. A raw dimension with ambiguous units stays in the source tags. Endpoint snapping and source line order have no surveyed hydraulic confidence. The 15 terrain associations retain their candidate status. [Task 3.5 results](phase-3-task-3.4-3.5.md)

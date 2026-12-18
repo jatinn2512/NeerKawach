@@ -1,8 +1,4 @@
-"""Generate P7 inundation and road-impact products from validated P6 outputs.
-
-This script is deliberately downstream-only. It reads P6 depth rasters and
-existing P1/P4 road products; it does not rerun or alter P1-P6 models.
-"""
+"""Evaluate a validated P3 or P6 flood-depth series on its original grid."""
 
 from __future__ import annotations
 
@@ -13,31 +9,21 @@ import math
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import numpy as np
 import rasterio
 from rasterio.features import geometry_mask, rasterize, shapes
 from rasterio.warp import transform_geom
 
-
-from run_manifest import record_period, simulation_run, validation_results
+from inundation_inputs import select_event
+from run_manifest import file_record, record_period, simulation_run, validation_results
 
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG_PATH = ROOT / "config" / "inundation.json"
-P6_DEPTH_DIR = ROOT / "data" / "coupling" / "results" / "coupled_surface_depth"
-P6_MAX_DEPTH_PATH = ROOT / "data" / "coupling" / "results" / "coupled_max_depth.tif"
-P6_SUMMARY_PATH = ROOT / "data" / "coupling" / "results" / "coupling_summary.json"
-P6_BALANCE_PATH = ROOT / "data" / "coupling" / "results" / "coupling_water_balance.json"
 STUDY_AREA_PATH = ROOT / "config" / "study_area.json"
-ROADS_PATH = ROOT / "data" / "roads" / "processed" / "bellandur_roads.geojson"
-OUTPUT_DIR = ROOT / "data" / "inundation"
-RASTER_DIR = OUTPUT_DIR / "rasters"
-VECTOR_DIR = OUTPUT_DIR / "vectors"
-ROAD_DIR = OUTPUT_DIR / "roads"
-METRICS_DIR = OUTPUT_DIR / "metrics"
-METADATA_DIR = OUTPUT_DIR / "metadata"
-SCRIPT_VERSION = "p7-inundation-1.0.0"
+SCRIPT_VERSION = "p7-inundation-2.0"
 OUTPUT_NODATA = -9999.0
 RISK_NODATA = 255
 
@@ -87,52 +73,38 @@ def canonical_polygon(area: dict[str, Any]) -> dict[str, Any]:
 
 def validate_config(config: dict[str, Any]) -> None:
     threshold = float(config["depth_threshold_m"])
-    if threshold <= 0:
-        raise ValueError("P7 depth threshold must be positive")
+    if not math.isfinite(threshold) or threshold <= 0:
+        raise ValueError("P7 depth threshold must be finite and positive")
     classes = config["risk_classification"]
-    expected_codes = {"none": 0, "shallow": 1, "moderate": 2, "deep": 3}
-    if {name: item["code"] for name, item in classes.items()} != expected_codes:
-        raise ValueError("P7 risk-classification codes are invalid")
-    if float(classes["shallow"]["minimum_depth_m"]) != threshold:
-        raise ValueError("P7 shallow risk threshold must equal inundation threshold")
+    names = ("none", "shallow", "moderate", "deep")
+    lows = [float(classes[name]["minimum_depth_m"]) for name in names]
+    if (set(classes) != set(names) or lows[:2] != [0., threshold] or
+            not all(math.isfinite(x) for x in lows) or not all(x < y for x,y in zip(lows, lows[1:])) or
+            any(classes[name]["code"] != i or classes[name]["maximum_depth_m_exclusive"] != high
+                for i, (name, high) in enumerate(zip(names, [*lows[1:], None])))):
+        raise ValueError("Inundation classes must be contiguous, increasing and start at the configured threshold")
 
 
-def load_depth_states(config: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    paths = sorted(P6_DEPTH_DIR.glob("depth_*.tif"))
-    if not paths:
-        raise FileNotFoundError(f"No P6 timestamped depth rasters found in {P6_DEPTH_DIR}")
-    states = []
-    template_profile = None
-    template_crs = None
-    template_transform = None
-    template_shape = None
-    previous_time = None
-    for path in paths:
-        with rasterio.open(path) as dataset:
-            tags = dataset.tags()
-            timestamp = tags.get("TIMESTAMP")
-            if not timestamp:
-                raise ValueError(f"P6 depth raster has no TIMESTAMP tag: {path}")
-            current_time = parse_timestamp(timestamp)
-            if previous_time is not None and current_time <= previous_time:
-                raise ValueError("P6 depth raster timestamps are not strictly increasing")
-            previous_time = current_time
-            array = dataset.read(1).astype(np.float64)
-            if template_profile is None:
-                template_profile = dataset.profile.copy()
-                template_crs = dataset.crs
-                template_transform = dataset.transform
-                template_shape = array.shape
-            elif dataset.crs != template_crs or dataset.transform != template_transform or array.shape != template_shape:
-                raise ValueError("P6 depth rasters are not spatially aligned")
-            nodata = dataset.nodata if dataset.nodata is not None else OUTPUT_NODATA
-            valid = np.isfinite(array) & (array != nodata)
-            if np.any(array[valid] < -1e-9):
-                raise ValueError(f"Negative P6 depth found in {path}")
-            states.append({"path": path, "timestamp": timestamp, "datetime": current_time, "array": np.maximum(array, 0.0), "valid": valid})
-    if template_crs is None or template_transform is None or template_shape is None:
-        raise ValueError("P6 depth raster template could not be established")
-    return states, {"profile": template_profile, "crs": template_crs, "transform": template_transform, "shape": template_shape}
+def read_depth(path, spatial, expected_timestamp=None):
+    with rasterio.open(path) as ds:
+        if ds.count != 1 or (ds.crs, ds.transform, ds.shape) != (spatial["crs"], spatial["transform"], spatial["shape"]):
+            raise ValueError(f"Depth grid mismatch: {path}")
+        if expected_timestamp is not None and ds.tags().get("TIMESTAMP") != expected_timestamp:
+            raise ValueError(f"Depth timestamp mismatch: {path}")
+        values = ds.read(1).astype(np.float64)
+        valid = ds.read_masks(1) != 0
+        if not np.array_equal(valid, spatial["mask"]):
+            raise ValueError(f"Depth mask mismatch: {path}")
+        if not np.isfinite(values[valid]).all() or np.any(values[valid] < 0):
+            raise ValueError(f"Invalid depth inside valid mask: {path}")
+        return values
+
+
+def threshold_state(values, valid, threshold, sample_s, weight_s, first, duration):
+    wet = valid & (values >= threshold)
+    first[wet & (first < 0)] = sample_s
+    duration[wet] += weight_s
+    return wet
 
 
 def canonical_mask(area: dict[str, Any], spatial: dict[str, Any]) -> np.ndarray:
@@ -161,7 +133,7 @@ def write_raster(path: Path, source_profile: dict[str, Any], values: np.ndarray,
         dataset.update_tags(**{key: str(value) for key, value in tags.items()})
 
 
-def extent_features(binary: np.ndarray, mask: np.ndarray, spatial: dict[str, Any], timestamp: str, threshold: float) -> list[dict[str, Any]]:
+def extent_features(binary: np.ndarray, mask: np.ndarray, spatial: dict[str, Any], timestamp: str, threshold: float, phase="P6") -> list[dict[str, Any]]:
     features = []
     for geometry, value in shapes(binary.astype(np.uint8), mask=mask, transform=spatial["transform"]):
         if int(value) != 1:
@@ -170,7 +142,7 @@ def extent_features(binary: np.ndarray, mask: np.ndarray, spatial: dict[str, Any
         features.append({
             "type": "Feature",
             "properties": {
-                "source_phase": "P6",
+                "source_phase": phase,
                 "timestamp": timestamp,
                 "depth_threshold_m": threshold,
                 "units": "inundated cell footprint",
@@ -180,12 +152,12 @@ def extent_features(binary: np.ndarray, mask: np.ndarray, spatial: dict[str, Any
     return features
 
 
-def write_extent(path: Path, features: list[dict[str, Any]], timestamp: str, threshold: float, source_files: list[str]) -> None:
+def write_extent(path: Path, features: list[dict[str, Any]], timestamp: str, threshold: float, source_files: list[str], phase="P6", provenance=None) -> None:
     payload = {
         "type": "FeatureCollection",
         "name": "bellandur_flood_extent",
         "crs": {"type": "name", "properties": {"name": "EPSG:4326"}},
-        "properties": {"source_phase": "P6", "timestamp": timestamp, "depth_threshold_m": threshold, "source_files": source_files},
+        "properties": {**(provenance or {}), "source_phase": phase, "timestamp": timestamp, "depth_threshold_m": threshold, "source_files": source_files},
         "features": features,
     }
     write_json(path, payload)
@@ -292,257 +264,163 @@ def build_road_geojson(roads: dict[str, Any], summary_rows: list[dict[str, Any]]
     return {"type": "FeatureCollection", "name": "bellandur_road_flood_impact", "crs": {"type": "name", "properties": {"name": "EPSG:4326"}}, "features": features}
 
 
+def legacy_source(config):
+    paths_by_name = {k: ROOT/v for k,v in config["legacy_fixture"].items() if k != "source_phase"}
+    summary, balance = load_json(paths_by_name["source_summary"]), load_json(paths_by_name["source_water_balance"])
+    if summary["validation_status"] != "PASS":
+        raise ValueError("Archived P6 fixture failed validation")
+    paths = sorted(paths_by_name["source_depth_directory"].glob("depth_*.tif"))
+    steps = balance["surface_steps"]
+    if not paths or len(paths) != len(steps):
+        raise ValueError("Incomplete legacy P6 depth series")
+    dt = summary["coupling_timestep_seconds"]
+    frames = [dict(path=path, timestamp=row["timestamp"], sample_s=i*dt, interval_start_s=i*dt,
+                   weight_s=dt if i < len(steps)-1 else 0, baseline=None, storage=row["step"]["final_storage_m3"])
+              for i, (path, row) in enumerate(zip(paths, steps))]
+    source = dict(source_phase="P6", source_run_id=summary["run_id"], mapping_mode="legacy-provisional-fixture",
+                  historical=False, rainfall_source="synthetic_test", clock="synthetic UTC")
+    return source, frames, paths_by_name["source_max_depth_raster"], paths[0], [paths_by_name["source_summary"], paths_by_name["source_water_balance"], paths_by_name["source_max_depth_raster"], paths_by_name["road_source"], *paths]
 
-def run() -> dict[str, Any]:
-    def inputs():
-        return [ROADS_PATH, P6_SUMMARY_PATH, P6_BALANCE_PATH, P6_MAX_DEPTH_PATH,
-                *sorted(P6_DEPTH_DIR.glob("depth_*.tif"))]
-    with simulation_run(ROOT, "P7", inputs, [OUTPUT_DIR], [CONFIG_PATH, STUDY_AREA_PATH]) as manifest:
-        summary = _run(manifest["run_id"])
-        record_period(manifest, summary["timestamps"], 0)
-        checks = load_json(METRICS_DIR / "p7_validation.json")
-        validation_results(manifest, {k: v for k, v in checks.items() if k != "vector_crs_valid"})
+
+def run(source_run=None, config_path=None):
+    run_id = str(uuid4())
+    folder = ROOT/"data/runs"/run_id/"inundation"
+    config_path = (config_path or CONFIG_PATH).resolve()
+    with simulation_run(ROOT, "P7", [], [folder], [config_path, STUDY_AREA_PATH], run_id=run_id) as manifest:
+        manifest["configuration"]["requested_source_run"] = source_run
+        config = load_json(config_path)
+        validate_config(config)
+        source, frames, maximum, template, files = select_event(ROOT, source_run) if source_run else legacy_source(config)
+        manifest["inputs"].extend(file_record(ROOT, path) for path in files)
+        manifest["source_event"] = source
+        summary = evaluate(folder, run_id, config, source, frames, maximum, template, legacy=source_run is None)
+        manifest["configuration"]["duration_seconds"] = sum(f["weight_s"] for f in frames)
+        if not source["historical"]:
+            record_period(manifest, [frames[0]["timestamp"], frames[-1]["timestamp"]], frames[-1]["weight_s"])
+        validation_results(manifest, {"spatial_and_temporal_checks_passed": True})
         return summary
 
 
-def _run(run_id: str) -> dict[str, Any]:
-    config = load_json(CONFIG_PATH)
-    validate_config(config)
-    area = load_json(STUDY_AREA_PATH)
-    roads = load_json(ROADS_PATH)
-    p6_summary = load_json(P6_SUMMARY_PATH)
-    p6_balance = load_json(P6_BALANCE_PATH)
-    states, spatial = load_depth_states(config)
-    domain_mask = canonical_mask(area, spatial)
-    if not np.any(domain_mask):
-        raise ValueError("Canonical Bellandur bbox does not intersect the P6 raster")
-    invalid_inside = np.logical_or.reduce([~state["valid"] for state in states]) & domain_mask
-    if np.any(invalid_inside):
-        raise ValueError("P6 depth rasters contain invalid pixels inside the canonical study-area mask")
+def evaluate(folder, run_id, config, source, frames, source_max, template, legacy=False):
+    with rasterio.open(template) as ds:
+        spatial = dict(profile=ds.profile, transform=ds.transform, crs=ds.crs, shape=ds.shape, mask=ds.read_masks(1) != 0)
+    if str(spatial["crs"]) != config["provenance"]["source_crs"]:
+        raise ValueError("Unsupported source CRS")
+    valid = spatial["mask"].copy()
+    if legacy:
+        valid &= canonical_mask(load_json(STUDY_AREA_PATH), spatial)
+    affine = spatial["transform"]
+    area = abs(affine.a*affine.e-affine.b*affine.d) * spatial["crs"].linear_units_factor[1]**2
+    if not np.any(valid) or not math.isfinite(area) or area <= 0:
+        raise ValueError("Empty or invalid source grid")
     threshold = float(config["depth_threshold_m"])
-    cell_area = abs(float(spatial["transform"].a * spatial["transform"].e))
-    source_files = [relative(state["path"]) for state in states] + [relative(P6_MAX_DEPTH_PATH)]
-    generated_at = timestamp_text(datetime.now(timezone.utc))
-    area_rows = []
-    extent_outputs = []
-    maximum_depth = 0.0
-    maximum_depth_timestamp = None
-    maximum_area = 0.0
-    maximum_area_timestamp = None
-    maximum_arrays = []
-    for index, state in enumerate(states):
-        masked = np.where(domain_mask, state["array"], OUTPUT_NODATA).astype(np.float32)
-        valid_values = state["array"][domain_mask]
-        max_depth = float(np.max(valid_values)) if valid_values.size else 0.0
-        inundated = domain_mask & (state["array"] >= threshold)
-        inundated_area = float(np.count_nonzero(inundated) * cell_area)
-        class_name, class_code = risk_class(max_depth, config)
-        depth_path = RASTER_DIR / f"depth_{index:04d}.tif"
-        write_raster(depth_path, spatial["profile"], masked, OUTPUT_NODATA, {
-            "PRODUCT": "P7 Bellandur flood depth",
-            "SOURCE_PHASE": "P6",
-            "SOURCE_FILE": relative(state["path"]),
-            "STUDY_AREA_CONFIG": relative(STUDY_AREA_PATH),
-            "TIMESTAMP": state["timestamp"],
-            "DEPTH_UNITS": "metres",
-            "DEPTH_THRESHOLD_M": threshold,
-            "MASK_METHOD": "pixel center within canonical EPSG:4326 bbox transformed to source CRS",
-        }, "float32")
-        extent_path = VECTOR_DIR / f"extent_{index:04d}.geojson"
-        features = extent_features(inundated.astype(np.uint8), domain_mask, spatial, state["timestamp"], threshold)
-        write_extent(extent_path, features, state["timestamp"], threshold, [relative(state["path"])])
-        extent_outputs.append(relative(extent_path))
-        area_rows.append({
-            "timestamp": state["timestamp"],
-            "inundated_area_m2": inundated_area,
-            "inundated_cell_count": int(np.count_nonzero(inundated)),
-            "maximum_flood_depth_m": max_depth,
-            "maximum_depth_risk_class": class_name,
-            "maximum_depth_risk_code": class_code,
-            "depth_threshold_m": threshold,
-            "source_phase": "P6",
-            "source_raster": relative(state["path"]),
-        })
-        maximum_arrays.append(np.where(domain_mask, state["array"], 0.0))
-        if max_depth > maximum_depth:
-            maximum_depth = max_depth
-            maximum_depth_timestamp = state["timestamp"]
-        if inundated_area > maximum_area:
-            maximum_area = inundated_area
-            maximum_area_timestamp = state["timestamp"]
-    maximum_array = np.maximum.reduce(maximum_arrays)
-    with rasterio.open(P6_MAX_DEPTH_PATH) as source_max_dataset:
-        source_max_array = source_max_dataset.read(1).astype(np.float64)
-        source_max_nodata = source_max_dataset.nodata if source_max_dataset.nodata is not None else OUTPUT_NODATA
-        source_max_valid = np.isfinite(source_max_array) & (source_max_array != source_max_nodata)
-        maximum_raster_matches_time_series = (
-            source_max_dataset.crs == spatial["crs"]
-            and source_max_dataset.transform == spatial["transform"]
-            and source_max_array.shape == spatial["shape"]
-            and np.all(source_max_valid[domain_mask])
-            and np.allclose(source_max_array[domain_mask], maximum_array[domain_mask], rtol=0.0, atol=1e-5)
-        )
-    if not maximum_raster_matches_time_series:
-        raise ValueError("P6 maximum-depth raster does not match the timestamped P6 depth states")
-    max_inundated = domain_mask & (maximum_array >= threshold)
-    max_depth_path = RASTER_DIR / "max_depth.tif"
-    write_raster(max_depth_path, spatial["profile"], np.where(domain_mask, maximum_array, OUTPUT_NODATA), OUTPUT_NODATA, {
-        "PRODUCT": "P7 Bellandur maximum flood depth",
-        "SOURCE_PHASE": "P6",
-        "SOURCE_FILES": ";".join(source_files),
-        "STUDY_AREA_CONFIG": relative(STUDY_AREA_PATH),
-        "DEPTH_UNITS": "metres",
-        "DEPTH_THRESHOLD_M": threshold,
-        "MASK_METHOD": "pixel center within canonical EPSG:4326 bbox transformed to source CRS",
-    }, "float32")
-    risk_values = np.full(spatial["shape"], RISK_NODATA, dtype=np.uint8)
-    for name, item in config["risk_classification"].items():
-        if name == "none":
-            cell_mask = domain_mask & (maximum_array < float(item["maximum_depth_m_exclusive"]))
-        elif item["maximum_depth_m_exclusive"] is None:
-            cell_mask = domain_mask & (maximum_array >= float(item["minimum_depth_m"]))
-        else:
-            cell_mask = domain_mask & (maximum_array >= float(item["minimum_depth_m"])) & (maximum_array < float(item["maximum_depth_m_exclusive"]))
-        risk_values[cell_mask] = int(item["code"])
-    risk_path = RASTER_DIR / "max_risk_class.tif"
-    write_raster(risk_path, spatial["profile"], risk_values, RISK_NODATA, {
-        "PRODUCT": "P7 Bellandur project-defined maximum depth risk class",
-        "SOURCE_PHASE": "P6",
-        "SOURCE_FILE": relative(max_depth_path),
-        "CLASSIFICATION": "config/inundation.json",
-        "DEPTH_THRESHOLD_M": threshold,
-        "CLASS_CODES": "0 none, 1 shallow, 2 moderate, 3 deep",
-    }, "uint8")
-    max_extent_path = VECTOR_DIR / "max_extent.geojson"
-    write_extent(max_extent_path, extent_features(max_inundated.astype(np.uint8), domain_mask, spatial, "maximum_over_time", threshold), "maximum_over_time", threshold, source_files)
-    roads_timeseries, roads_summary = build_road_records(roads, states, spatial, domain_mask, config)
-    area_fields = ["timestamp", "inundated_area_m2", "inundated_cell_count", "maximum_flood_depth_m", "maximum_depth_risk_class", "maximum_depth_risk_code", "depth_threshold_m", "source_phase", "source_raster"]
-    road_timeseries_fields = ["timestamp", "road_id", "osm_id", "name", "highway", "max_intersecting_depth_m", "affected", "risk_class", "source_phase", "source_raster"]
-    road_summary_fields = ["road_id", "osm_id", "name", "highway", "length_m", "affected", "maximum_intersecting_depth_m", "first_inundation_timestamp", "peak_inundation_timestamp", "duration_above_threshold_seconds", "peak_risk_class", "source_phase", "depth_threshold_m", "road_elevation_used"]
-    area_csv = METRICS_DIR / "inundation_timeseries.csv"
-    road_timeseries_csv = ROAD_DIR / "road_impact_timeseries.csv"
-    road_summary_csv = ROAD_DIR / "road_impact_summary.csv"
-    write_csv(area_csv, area_rows, area_fields)
-    write_csv(road_timeseries_csv, roads_timeseries, road_timeseries_fields)
-    write_csv(road_summary_csv, roads_summary, road_summary_fields)
-    road_geojson_path = ROAD_DIR / "road_impacts.geojson"
-    write_json(road_geojson_path, build_road_geojson(roads, roads_summary))
-    road_affected = [row for row in roads_summary if row["affected"]]
-    road_peak = max(roads_summary, key=lambda row: row["maximum_intersecting_depth_m"], default=None)
-    first_road_time = min((row["first_inundation_timestamp"] for row in road_affected if row["first_inundation_timestamp"]), default="")
-    per_timestamp_road = []
-    for timestamp in [state["timestamp"] for state in states]:
-        current = [row for row in roads_timeseries if row["timestamp"] == timestamp and row["affected"]]
-        per_timestamp_road.append({"timestamp": timestamp, "affected_road_segment_count": len(current), "affected_road_length_m": sum(float(next(item["length_m"] for item in roads_summary if item["road_id"] == row["road_id"])) for row in current)})
-    for row in area_rows:
-        road_metrics = next(item for item in per_timestamp_road if item["timestamp"] == row["timestamp"])
-        row.update(road_metrics)
-    write_csv(area_csv, area_rows, area_fields + ["affected_road_segment_count", "affected_road_length_m"])
-    provenance = {
-        "processing_script": SCRIPT_VERSION,
-        "generated_at_utc": generated_at,
-        "source_phase": "P6",
-        "source_model_identifier": config["provenance"]["source_model_identifier"],
-        "source_files": source_files + [relative(P6_SUMMARY_PATH), relative(P6_BALANCE_PATH)],
-        "study_area_config": relative(STUDY_AREA_PATH),
-        "study_area": area,
-        "source_crs": str(spatial["crs"]),
-        "output_raster_crs": str(spatial["crs"]),
-        "output_vector_crs": "EPSG:4326",
-        "depth_units": "metres",
-        "area_units": "square metres",
-        "road_length_units": "metres",
-        "depth_threshold_m": threshold,
-        "threshold_definition": config["threshold_definition"],
-        "threshold_status": config["threshold_status"],
-        "road_intersection_method": config["road_intersection"],
-        "outputs": {
-            "depth_rasters": [relative(RASTER_DIR / f"depth_{index:04d}.tif") for index in range(len(states))],
-            "maximum_depth_raster": relative(max_depth_path),
-            "risk_class_raster": relative(risk_path),
-            "extent_vectors": extent_outputs,
-            "maximum_extent_vector": relative(max_extent_path),
-            "inundation_timeseries": relative(area_csv),
-            "road_impact_timeseries": relative(road_timeseries_csv),
-            "road_impact_summary": relative(road_summary_csv),
-            "road_impact_geojson": relative(road_geojson_path),
-        },
-    }
-    provenance_path = METADATA_DIR / "p7_provenance.json"
-    write_json(provenance_path, provenance)
+    phase = source["source_phase"]
+    tags = dict(SOURCE_PHASE=phase, SOURCE_RUN_ID=source["source_run_id"], RUN_ID=run_id,
+                MAPPING_MODE=source["mapping_mode"], DEPTH_THRESHOLD_M=threshold, CLOCK=source["clock"])
+    raster_dir, vector_dir, metrics = folder/"rasters", folder/"vectors", folder/"metrics"
+    first = np.full(valid.shape, -1., dtype=np.float64)
+    duration = np.zeros(valid.shape, dtype=np.float64)
+    peak = np.zeros(valid.shape, dtype=np.float64)
+    rows, road_states = [], []
+    largest_volume_error = 0.
 
-    summary = {
-        "processing_script": SCRIPT_VERSION,
-        "generated_at_utc": generated_at,
-        "source_phase": "P6",
-        "source_model_identifier": config["provenance"]["source_model_identifier"],
-        "study_area": area,
-        "crs": {"raster": str(spatial["crs"]), "vector": "EPSG:4326"},
-        "units": {"depth": "metres", "area": "square metres", "road_length": "metres", "duration": "seconds"},
-        "depth_threshold_m": threshold,
-        "timestamp_count": len(states),
-        "timestamps": [state["timestamp"] for state in states],
-        "metrics_definition": {
-            "inundated_area": "instantaneous area of masked raster cells at or above the threshold",
-            "maximum_flood_depth": "maximum valid cell depth over the time-stepped P6 states",
-            "road_duration": config["road_intersection"]["duration_definition"],
-            "p6_totals": "inherited cumulative/final values from P6 water-balance outputs; not recomputed by P7",
-        },
-        "maximum_flood_depth": {"value_m": maximum_depth, "timestamp": maximum_depth_timestamp, "metric_type": "maximum_over_time"},
-        "maximum_inundated_area": {"value_m2": maximum_area, "timestamp": maximum_area_timestamp, "metric_type": "maximum_instantaneous_snapshot"},
-        "final_state": {"timestamp": states[-1]["timestamp"], "inundated_area_m2": area_rows[-1]["inundated_area_m2"], "maximum_depth_m": area_rows[-1]["maximum_flood_depth_m"], "metric_type": "final_poststorm_snapshot"},
-        "roads": {
-            "total_segment_count": len(roads_summary),
-            "affected_segment_count": len(road_affected),
-            "affected_length_m": sum(float(row["length_m"]) for row in road_affected),
-            "maximum_road_intersecting_depth": {"value_m": road_peak["maximum_intersecting_depth_m"] if road_peak else 0.0, "road_id": road_peak["road_id"] if road_peak else "", "timestamp": road_peak["peak_inundation_timestamp"] if road_peak else "", "metric_type": "maximum_over_time"},
-            "first_inundation_timestamp": first_road_time,
-            "peak_inundation_timestamp": road_peak["peak_inundation_timestamp"] if road_peak else "",
-        },
-        "inherited_p6_totals": {
-            "surface_to_drainage_transfer_m3": p6_balance["surface_domain"]["surface_to_drainage_transfer_m3"],
-            "drainage_to_surface_return_m3": p6_balance["surface_domain"]["drainage_to_surface_return_m3"],
-            "unmapped_overflow_m3": p6_balance["drainage_domain"]["unmapped_overflow_m3"],
-            "final_surface_storage_m3": p6_balance["surface_domain"]["final_surface_storage_m3"],
-            "final_drainage_storage_m3": p6_balance["drainage_domain"]["final_routing_storage_m3"],
-            "p6_unexplained_residual_m3": p6_balance["coupled_domain"]["unexplained_residual_m3"],
-            "p6_raw_global_residual_m3": p6_balance["coupled_domain"]["global_residual_m3"],
-            "p6_raw_global_balance_within_tolerance": abs(p6_balance["coupled_domain"]["global_residual_m3"])
-                <= p6_balance["coupled_domain"]["mass_balance_tolerance_m3"],
-            "metric_type": "inherited_from_P6_balance",
-        },
-        "outputs": provenance["outputs"],
-        "provenance_file": relative(provenance_path),
-        "limitations": ["Depth is inherited from P6 surface-water states; P7 does not calculate new hydraulic depths.", "Road impacts use rasterized OSM line footprints and do not use road elevations or observed flood depths.", "The 0.05 m inundation and risk thresholds are project-defined visualization/decision thresholds, not a scientific or regulatory standard.", "P6 terrain-inferred drainage connections and synthetic rainfall provenance remain unchanged."],
-    }
-    summary.update(run_id=run_id, p6_run_id=p6_summary.get("run_id"),
-                   p6_validation_status=p6_summary.get("validation_status"))
-    summary_path = METRICS_DIR / "p7_summary.json"
-    write_json(summary_path, summary)
-    validation = {
-        "test_status": "PASS",
-        "source_phase": "P6",
-        "timestamped_depth_rasters": len(states),
-        "canonical_mask_pixel_count": int(np.count_nonzero(domain_mask)),
-        "all_depth_values_finite_inside_mask": True,
-        "all_depth_values_nonnegative_inside_mask": True,
-        "maximum_raster_matches_time_series": bool(maximum_raster_matches_time_series),
-        "road_features_processed": len(roads_summary),
-        "extent_outputs_generated": len(extent_outputs),
-        "crs_valid": str(spatial["crs"]) == "EPSG:32643",
-        "vector_crs_valid": True,
-        "threshold_m": threshold,
-        "outputs": {"summary": relative(summary_path), "provenance": relative(provenance_path), "validation": relative(METRICS_DIR / "p7_validation.json")},
-    }
-    write_json(METRICS_DIR / "p7_validation.json", validation)
+    def product(name, values, units, dtype="float32", nodata=OUTPUT_NODATA, **extra):
+        path = raster_dir/(name+".tif")
+        write_raster(path, spatial["profile"], np.where(valid, values, nodata), nodata,
+                     dict(tags, PRODUCT=name, UNITS=units, **extra), dtype)
+        return relative(path)
+
+    def polygons(name, mask, label, level, sources):
+        path = vector_dir/(name+".geojson")
+        features = extent_features(mask, valid, spatial, label, level, phase)
+        write_extent(path, features, label, level, sources, phase, source)
+        return relative(path)
+
+    for i, state in enumerate(frames):
+        values = read_depth(state["path"], spatial, state["timestamp"])
+        if state["baseline"] is not None:
+            baseline = read_depth(state["baseline"], spatial)
+            if not np.array_equal(values[valid], baseline[valid]):
+                raise ValueError("Inactive coupling disagrees with standalone P3 depths")
+        # P3/P6 ledger storage uses float64; the saved depth values are float32.
+        volume = float(values[spatial["mask"]].sum()*area)
+        difference = abs(volume-state["storage"])
+        if not math.isfinite(difference) or difference > 1e-6 + abs(state["storage"])*np.finfo(np.float32).eps/2:
+            raise ValueError(f"Depth volume disagrees with source storage at state {i}")
+        largest_volume_error = max(difference, largest_volume_error)
+        label = state["timestamp"]
+        wet = threshold_state(values, valid, threshold, state["sample_s"], state["weight_s"], first, duration)
+        np.maximum(peak, values, out=peak, where=valid)
+        product(f"depth_{i:04d}", values, "m", TIMESTAMP=label, SOURCE_FILE=relative(state["path"]))
+        polygons(f"extent_{i:04d}", wet, label, threshold, [relative(state["path"])])
+        count = int(wet.sum())
+        rows.append(dict(timestamp=label, elapsed_seconds=state["sample_s"], represented_seconds=state["weight_s"],
+                         represented_interval_start_seconds=state["interval_start_s"],
+                         inundated_area_m2=count*area, inundated_cell_count=count,
+                         maximum_flood_depth_m=float(values[valid].max()), depth_threshold_m=threshold,
+                         grid_storage_m3=volume, upstream_storage_m3=state["storage"], source_phase=phase,
+                         mapping_mode=source["mapping_mode"], source_raster=relative(state["path"])))
+        if legacy:
+            road_states.append(dict(state, array=values, datetime=parse_timestamp(label)))
+    if not np.array_equal(read_depth(source_max, spatial)[valid], peak[valid]):
+        raise ValueError("Event maximum raster disagrees with source frames")
+    union = valid & (peak >= threshold)
+    if not np.array_equal(first >= 0, union):
+        raise ValueError("First exceedances disagree with event footprint")
+    seconds = sum(f["weight_s"] for f in frames)
+    area_time = sum(r["inundated_area_m2"]*r["represented_seconds"] for r in rows)
+    if np.any(duration > seconds) or not math.isclose(float(duration.sum()*area), area_time, abs_tol=1e-6):
+        raise ValueError("Inundation duration and time series disagree")
+    classes = config["risk_classification"]
+    risk = np.zeros(valid.shape, dtype=np.uint8)
+    for name in ("shallow", "moderate", "deep"):
+        item = classes[name]
+        risk[valid & (peak >= item["minimum_depth_m"])] = item["code"]
+    deep = classes["deep"]["minimum_depth_m"]
+    paths = [relative(f["path"]) for f in frames]
+    outputs = dict(maximum_depth_raster=product("max_depth", peak, "m"),
+                   risk_class_raster=product("max_risk_class", risk, "class code", "uint8", RISK_NODATA),
+                   extent_raster=product("max_extent", union, "0/1", "uint8", RISK_NODATA),
+                   duration_raster=product("duration", duration, "s", "float64"),
+                   first_exceedance_raster=product("first_exceedance", first, "s", "float64", NEVER_EXCEEDED=-1),
+                   maximum_extent_vector=polygons("max_extent", union, "maximum_over_time", threshold, paths),
+                   hotspots=polygons("hotspots", valid & (peak >= deep), "maximum_over_time", deep, paths))
+    if legacy:
+        roads = load_json(ROOT/config["legacy_fixture"]["road_source"])
+        series, totals = build_road_records(roads, road_states, spatial, valid, config)
+        for name, records in (("road_impact_timeseries", series), ("road_impact_summary", totals)):
+            write_csv(folder/"roads"/(name+".csv"), records, list(records[0]))
+        write_json(folder/"roads/road_impacts.geojson", build_road_geojson(roads, totals))
+    area_csv = metrics/"inundation_timeseries.csv"
+    write_csv(area_csv, rows, list(rows[0]))
+    outputs["inundation_timeseries"] = relative(area_csv)
+    wettest = max(rows, key=lambda r:r["inundated_area_m2"])
+    deepest = max(rows, key=lambda r:r["maximum_flood_depth_m"])
+    summary = dict(run_id=run_id, processing_script=SCRIPT_VERSION, **source, outputs=outputs,
+                   depth_threshold_m=threshold, threshold_status=config["threshold_status"],
+                   valid_cells=int(valid.sum()), nodata_cells=int((~valid).sum()), cell_area_m2=area,
+                   timestamps=[r["timestamp"] for r in rows], event_seconds=seconds,
+                   maximum_flood_depth=dict(value_m=deepest["maximum_flood_depth_m"], timestamp=deepest["timestamp"]),
+                   maximum_inundated_area=dict(value_m2=wettest["inundated_area_m2"], timestamp=wettest["timestamp"]),
+                   ever_inundated_area_m2=float(union.sum()*area), maximum_duration_seconds=float(duration.max()),
+                   hotspot_threshold_m=deep, hotspot_area_m2=float((valid & (peak >= deep)).sum()*area),
+                   area_time_m2_seconds=area_time, max_raster_ledger_difference_m3=largest_volume_error,
+                   validation_evidence="numerical and spatial consistency", field_validation="unavailable",
+                   final_state=rows[-1])
+    write_json(metrics/"p7_summary.json", summary)
+    write_json(folder/"metadata/p7_provenance.json", dict(source, source_files=paths, maximum=relative(source_max),
+               grid_template=relative(template), crs=str(spatial["crs"]), transform=list(affine), outputs=outputs))
+    write_json(metrics/"p7_validation.json", dict(test_status="PASS", states_checked=len(rows),
+               maximum_raster_matches_time_series=True, storage_checked=True, field_validation="unavailable",
+               standalone_p3_frames_compared=sum(f["baseline"] is not None for f in frames)))
     return summary
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.parse_args()
-    print(json.dumps(run(), indent=2))
-
-
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source-run", help="Successful P3 or P6 UUID. Omit to reproduce the archived fixture.")
+    parser.add_argument("--config", type=Path)
+    args = parser.parse_args()
+    result = run(args.source_run, args.config)
+    print(json.dumps({"run_id": result["run_id"], "source": result["source_run_id"],
+                      "mode": result["mapping_mode"], "peak_m": result["maximum_flood_depth"]["value_m"]}))

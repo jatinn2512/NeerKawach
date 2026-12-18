@@ -2,20 +2,27 @@
   "model_name": "Bellandur P6 surface-to-drainage prototype coupling",
   "canonical_study_area": "config/study_area.json",
   "surface_grid": {
-    "grid_definition": "data/surface_routing/input/working_grid.json",
-    "depth_template": "data/surface_routing/input/dem_working.tif",
-    "flow_direction": "data/surface_routing/input/flow_direction_working.tif",
     "crs": "EPSG:32643",
     "cell_representation": "30 m projected raster cell with water depth in metres",
     "timestep_seconds": 300
   },
   "drainage_model": {
-    "p4_connections": "data/drainage/processed/surface_drainage_connections.geojson",
-    "p4_nodes": "data/drainage/processed/drainage_nodes.geojson",
-    "p5_model": "data/swmm/models/bellandur_prototype.inp",
-    "p5_mapping": "data/swmm/metadata/p4_to_swmm_mapping.json",
-    "hydraulic_timestep_seconds": 30,
-    "crs": "EPSG:4326"
+    "source": "P5 run and its validated P4 parent",
+    "observation_interval_seconds": 30,
+    "crs": "EPSG:4326",
+    "solver_profiles": {
+      "p5": {},
+      "tighter": {
+        "maximum_trials": 50,
+        "head_tolerance_m": 0.0001
+      },
+      "iterations": {
+        "maximum_trials": 50
+      },
+      "head": {
+        "head_tolerance_m": 0.0001
+      }
+    }
   },
   "architecture": {
     "name": "p3_surface_excess_to_p5_external_inflow",
@@ -31,23 +38,21 @@
     "maximum_transfer_rate_source": "model_assumption",
     "maximum_transfer_rate_units": "m3/s per P4 connection candidate",
     "exchange_interval_seconds": 300,
-    "volume_rule": "Reserve at most the smaller of available cell water and rate limit times interval. Fund the SWMM rate transition from that reservation and measure actual admission in native cubic metres.",
+    "volume_rule": "Each interval bounds reservations by cell water, assumed inlet rate and shared receiving-node free conduit storage. Each endpoint receives half of each adjacent conduit free volume. Outstanding reservations reduce available capacity. At or above modeled ground head, new capture stops.",
     "surface_water_units": "m3",
     "drainage_inflow_units": "m3/s"
   },
   "overflow_return": {
     "derived_swmm_allow_ponding": false,
     "method": "trapezoidal_SWMM_node_flooding_over_each_native_hydraulic_step",
-    "mapped_return_rule": "Return only flooding volume from a SWMM node that has an existing P4 surface connection candidate; place it in that candidate's mapped P3 working cell.",
+    "mapped_return_rule": "Return flooding only through active associations, split equally among the active source cells of the flooding node.",
     "unmapped_rule": "Record flooding at nodes without a defensible P4 surface connection but do not fabricate a surface location.",
     "node_depth_rule": "Node depth/head are diagnostics only and are not converted directly to surface depth.",
     "source": "model_assumption"
   },
   "rainfall": {
-    "source": "data/surface_routing/tests/synthetic_rainfall.json",
-    "source_type": "synthetic_test",
-    "units": "mm per 300 second timestep",
-    "historical": false
+    "source": "P3 run summary and pre-routing rainfall-excess bands",
+    "units": "m per interval"
   },
   "validation": {
     "mass_balance_tolerance_m3": 0.001,
@@ -63,5 +68,6 @@
     "drainage_node_source": "P4 drainage_nodes.geojson and P4-to-SWMM mapping",
     "transfer_capacity_source": "model_assumption",
     "overflow_location_source": "existing P4 surface connection candidate only"
-  }
+  },
+  "default_mapping_mode": "verified-only"
 }

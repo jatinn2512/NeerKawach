@@ -11,7 +11,7 @@ from rasterio.features import rasterize
 from rasterio.windows import Window, from_bounds
 from rasterio.warp import transform, transform_bounds, transform_geom
 
-from acquire_surface_sources import DEM, RAW, ROOT, SOIL_LAYERS, publish_directory
+from acquire_surface_sources import DEM, ROOT, SOIL_LAYERS, archive_directory, publish_directory, verify_tile_index
 from run_manifest import checksum
 from spatial_runoff import CLASSES, SCENARIOS
 
@@ -135,8 +135,11 @@ def prepare():
     config = read_json(CONFIG)
     raw_files, sources = {}, {}
     for key in ["worldcover_2021_v200", *SOIL_LAYERS]:
-        source_path = RAW / key / "source.json"
+        soil = key in SOIL_LAYERS
+        source_path = archive_directory(key, soil) / "source.json"
         src = read_json(source_path)
+        if soil:
+            verify_tile_index(source_path.parent, key, src)
         files = []
         for item in src["files"]:
             path = source_path.parent / item["file"]

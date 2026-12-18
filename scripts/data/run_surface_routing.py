@@ -349,8 +349,19 @@ def _run(args: argparse.Namespace, run_id: str, forcing=None, results_dir=None, 
         spatial, provenance = load_parameters(ROOT, args.surface_parameters, dem_path,
                                                getattr(args, "soil_scenario", None),
                                                getattr(args, "missing_soil", None) or "zero-credit")
-    result: SimulationResult = simulate(dem, valid, rainfall_steps, grid["cell_area_m2"], params, direction,
-                                         grid["pixel_size_m"][0], grid["pixel_size_m"][1], spatial_runoff=spatial)
+    results_dir.mkdir(parents=True, exist_ok=True)
+    excess_path = results_dir / "rainfall_excess_m.tif"
+    with rasterio.open(excess_path, "w", driver="GTiff", width=dem.shape[1], height=dem.shape[0],
+                       count=len(rainfall_steps), crs=crs, transform=transform, dtype="float64",
+                       nodata=-9999., compress="deflate", interleave="band") as excess:
+        excess.update_tags(PRODUCT="P3 rainfall excess before routing", RUN_ID=run_id)
+        def write_excess(index, timestamp, field):
+            excess.write(np.where(valid, field, -9999.), index+1)
+            excess.set_band_unit(index+1, "m")
+            excess.set_band_description(index+1, timestamp)
+        result: SimulationResult = simulate(dem, valid, rainfall_steps, grid["cell_area_m2"], params, direction,
+                                             grid["pixel_size_m"][0], grid["pixel_size_m"][1],
+                                             spatial_runoff=spatial, write_excess=write_excess)
     tolerance = params.mass_balance_tolerance_m3
     accounting_checks = {
         "rainfall_equals_runoff_plus_coefficient_loss": abs(result.total_rainfall_input_m3 - (result.total_runoff_input_m3 + result.total_coefficient_loss_m3)) <= tolerance,
@@ -391,6 +402,8 @@ def _run(args: argparse.Namespace, run_id: str, forcing=None, results_dir=None, 
         "source_dem": "data/dem/processed/bellandur_dem_buffered.tif",
         "steps": len(result.states),
         "initial_stored_water_m3": result.initial_stored_water_m3,
+        "coupling_input": {"rainfall_excess": excess_path.relative_to(ROOT).as_posix(),
+                           "dem": dem_path.relative_to(ROOT).as_posix(), "units": "m per interval"},
         "total_rainfall_input_m3": result.total_rainfall_input_m3,
         "total_runoff_input_m3": result.total_runoff_input_m3,
         "total_coefficient_loss_m3": result.total_coefficient_loss_m3,

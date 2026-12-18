@@ -1,108 +1,37 @@
-# P6 Surface-Water ↔ Drainage Coupling
+# P6 surface–drainage coupling
 
-## Scope
+P6 advances the Bellandur P3 surface model and the EPA SWMM model from a specified P5 run. The P5 manifest identifies the validated P4 network. Every execution writes a new `data/runs/<P6 UUID>/coupling/` directory. The run with the original uniform storm and unconditional candidate transfers remains archived under `data/coupling/`. [Original numerical benchmark](../NEERKAWACH_PHASE_1_FINAL_CLOSURE.md)
 
-P6 couples the existing P3 surface-routing prototype to the existing P4/P5
-drainage foundation for the Bellandur study area. It is a synthetic-fixture
-coupling run only. It does not implement surface routing, SWMM model
-construction, road routing, flood-depth validation, or a production API.
+## Run a scenario
 
-The canonical study area remains defined only by
-`config/study_area.json`. The P3 working surface grid is the existing projected
-30 m grid in EPSG:32643 and includes its existing processing buffer. P6 does
-not silently replace that grid with the canonical bbox.
-
-## Coupling architecture
-
-P3 owns rainfall and surface excess generation. The derived P6 SWMM input is
-created from the preserved P5 model with:
-
-- the `SyntheticStorm` rainfall values set to zero;
-- `ALLOW_PONDING NO`, so SWMM node flooding is an explicit overflow signal;
-- P3 surface excess injected as generated lateral inflow at existing P4/P5
-  drainage nodes.
-
-This prevents rainfall from being counted once in P3 and again in the SWMM
-subcatchments. The original P5 model is not modified.
-
-P3 advances every 300 seconds. At each boundary it applies the previous mapped overflow, updates surface water and reserves up to 75 m³ per candidate (0.25 m³/s for 300 s). These are assumed inlet capacities. The generated rate retains enough water to fund SWMM's half-step transitions when rates change. SWMM debits each inlet's reservation by the volume it actually admits. Where candidates share a node, their contributions are debited in proportion to their available balances. Unused water returns to its original cell at the end of the simulation.
-
-The control-free derived INP uses a 30-second rule clock so adaptive hydraulic steps land on the existing output boundaries. Hydraulic steps can be shorter. The node CSV reports instantaneous rates and integrated interval volumes separately. In the transfer CSV, `transfer_volume_m3` is the amount removed from the cell into the reservation. `native_admitted_m3`, `closing_reservation_m3` and `final_refund_m3` describe the subsequent settlement.
-
-## Connection and overflow rules
-
-P6 uses only the 15 existing P4 connection candidates in
-`data/drainage/processed/surface_drainage_connections.geojson`. It does not
-invent additional inlets or infer a new surface location from a SWMM node
-depth.
-
-P6 integrates successive node flooding rates by the trapezoidal rule over each native hydraulic step and checks their sum against SWMM's unrounded system flooding total. At a mapped node it shares the overflow among that node's candidates. The next surface step or the final state places each share in its candidate cell. Unmapped flooding leaves the coupled domain. Node depths and heads remain hydraulic diagnostics.
-
-The P4 candidate provenance remains `terrain_inferred` and
-`candidate_only_no_transfer_simulated`. Transfer capacity remains
-`model_assumption` provenance.
-
-## Mass-balance accounting
-
-The P3 surface balance is:
-
-```text
-initial surface storage
-+ rainfall input
-- coefficient loss
-- infiltration loss
-- boundary outflow
-- surface-to-drainage transfer
-+ mapped drainage-to-surface return
-= final surface storage
-+ surface residual
-```
-
-The external budget uses the native cumulative outfall flux and the measured change in surface, node and link storage. Internal capture and mapped overflow cancel across domains. The absolute volume tolerance of 0.001 m³ applies to surface accounting, exchange in each direction and the agreement between independent reconstructions. The reported gross residual must also fit the solver allowance of 1% of hydraulic inputs including initial storage. The old 30-second rectangle integration and the strict 0.001 m³ gross comparison remain available as diagnostics. [Equations, validation criteria and timestep sensitivity](../NEERKAWACH_PHASE_1_FINAL_CLOSURE.md)
-
-## Synthetic fixture result
-
-The 40 mm Bellandur fixture supplied 320,904 m³ of rain. The drains admitted 8,076.160 m³. SWMM flooded 4,451.300 m³, of which 2,817.714 m³ returned to mapped cells. The final surface and drainage storages were 232,745.354 and 2,412.048 m³. The gross residual was +57.446 m³ and the unrounded native continuity error was +0.711295%. Both numerical acceptance checks passed. The strict 0.001 m³ whole-domain comparison was false. [Full-precision ledger](../data/coupling/results/coupling_water_balance.json) · [Validation](../data/coupling/results/p6_validation.json)
-
-## Files
-
-Configuration and script:
-
-- `config/coupling_model.json`
-- `scripts/data/run_coupling.py`
-- `scripts/data/test_coupling.py`
-
-Derived input and outputs:
-
-- `data/coupling/input/bellandur_coupled_zero_rain.inp`
-- `data/coupling/results/surface_to_swmm_timeseries.csv`
-- `data/coupling/results/swmm_to_surface_timeseries.csv`
-- `data/coupling/results/swmm_node_timeseries.csv`
-- `data/coupling/results/swmm_link_timeseries.csv`
-- `data/coupling/results/coupled_surface_depth/`
-- `data/coupling/results/coupled_max_depth.tif`
-- `data/coupling/results/coupling_summary.json`
-- `data/coupling/results/coupling_water_balance.json`
-- `data/coupling/results/p6_validation.json`
-- `data/coupling/metadata/coupling_connections.json`
-- `data/coupling/preview/`
-
-The preserved P3, P4, and P5 source products remain in their original
-directories. P6 output is reproducible by running:
+From the repository root, select a successful P3 run with the rainfall-excess product and a successful P5 run prepared with `--p4-run`. Older P3 snapshots can be replayed with their original inputs to produce the required bands in a new run directory. Use the UUID printed by each runner.
 
 ```powershell
-& 'C:\Users\jxtro\AppData\Local\Programs\Python\Python313\python.exe' scripts/data/run_coupling.py
+python scripts/data/run_coupling.py --p3-run $p3 --p5-run $p5
+python scripts/data/run_coupling.py --p3-run $p3 --p5-run $p5 --mapping-mode provisional-benchmark
+python scripts/data/verify_coupling.py $p6
 ```
 
-## Limitations
+The default `verified-only` mode admits zero water with the current network. P4 has 15 isolated terrain candidates and zero verified inlet connections. The benchmark projects their source coordinates onto P3's 30 m grid, checks the original cell identifier, both P4 geometry endpoints, distance, provenance, receiving node and P5 mapping. Fourteen resolve to modeled junctions. One targets the assumed outfall and stays inactive. Distance confidence describes the nearest-node match. Each candidate retains its original evidence, eligibility and status in `metadata/coupling_connections.json`. New or unknown mapping schemas require explicit review.
 
-- The rainfall fixture is synthetic, not an observed event.
-- P4 surface-drainage connections are terrain-inferred candidates, not
-  surveyed inlet locations.
-- The transfer capacity is a configurable model assumption.
-- P5 contains assumption-driven elevations, conduit sizes, roughness, ponded
-  areas, and closed-terminal boundaries; P6 preserves those provenance flags.
-- Unmapped SWMM flooding is recorded but not assigned a fabricated surface
-  location.
-- No claim is made that the prototype depths or routing outputs represent
-  validated street-level flood conditions.
+## Surface and model clocks
+
+P3 publishes `results/rainfall_excess_m.tif` and identifies the DEM in `summary.json`. Each float64 band holds **metres per interval after coefficient and infiltration losses and before surface routing**. Band descriptions identify the corresponding P3 ledger row. P6 checks the upstream run IDs, input and output hashes, grid, masks, units, ordering, and the per-band volume against rainfall minus losses. It reuses P3's D8 route step. SWMM rainfall is zero throughout the derived input. The standalone P3 depth sequence serves as a reference for the verified-only run.
+
+At each 300 s interval P6 first applies any overflow from the preceding interval, routes the interval excess and reserves water. SWMM integrates the resulting generated lateral inflow over the same interval. Surface frames use the opening exchange timestamp for this operator split. The last frame settles remaining reservations and overflow. Historical ledgers retain the satellite observation labels and the relative interval bounds. The SWMM epoch of 2000-01-01 is arbitrary. Absolute historical interval bounds remain unknown.
+
+## Capacity and settlement
+
+The benchmark reserves the smallest of the routed surface water at the cell, 0.25 m³/s times 300 s, and the remaining capacity budget of the receiving node. Each conduit endpoint supplies half the currently unoccupied modeled circular conduit volume. Outstanding reservations reduce the node budget, and all candidates targeting the same node consume it once in connection-ID order. If modeled node head reaches its DEM ground elevation, no new reservation is made there. This is an interval-opening capacity estimate based on P5's assumed geometry and hydraulic state. It describes a numerical sensitivity, with no surveyed inlet rating or receiving-water connection.
+
+P6 funds the transition between successive SWMM rates, then debits actual admissions from the engine's per-node cumulative lateral volume. Candidates sharing a receiver pay in proportion to their reservations. The final refund goes to the original cell. P6 integrates flooding across every native hydraulic step and compares the total with the native solver. Active cells at a flooding receiver share its return equally. Flooding at all other nodes is counted as external loss. Engine observations are sampled every 30 s. The specified P5 routing step must divide that interval. Link velocity comes from the SWMM binary at those same timestamps.
+
+## Results and acceptance
+
+- `results/coupling_summary.json` identifies the upstream runs, mode, clock, solver diagnostics and outputs.
+- `results/coupling_water_balance.json` gives every surface and exchange budget, native flow continuity, external losses, drainage storage, reservations, refunds and the whole-system residual. The net exchange cancels from the combined budget.
+- `results/*timeseries.csv` contains requested reservations, bounds, actual admissions, overflow, node states and link states. Depth frames and a maximum-depth GeoTIFF preserve the DEM mask.
+- `results/p6_validation.json` and the parent run manifest record numerical failures. Surface and exchange tolerance is 0.001 m³. Native continuity and whole-system closure must meet the existing 1% hydraulic allowance. The strict 0.001 m³ whole-system comparison is a separate diagnostic. The CLI exits nonzero on failed acceptance.
+- `--solver-profile p5` inherits P5's dynamic-wave convergence options. The `iterations` profile sets the maximum number of trials to 50. The `head` profile sets the head tolerance to 0.0001 m. The `tighter` profile applies both changes. Component budgets identify which closed boundaries or outfall components contribute to the native residual. [Controlled comparison and component balances](phase-3-task-3.6-final.md)
+
+Benchmark P5 geometry includes assumed diameters and inverts, 30 closed-terminal components and one assumed free outfall. A simulated hydraulic return is specific to those assumptions. Rainfall observations supply forcing only. [Measured synthetic and historical results](phase-3-task-3.6.md)

@@ -1,8 +1,7 @@
 """Generate the maximum defensible P4-derived EPA SWMM model for P5.
 
 Every P4 component containing valid drainage links is represented in the same
-SWMM input without adding links between components. The sole P4 outfall is
-retained. Linked components without a verified outfall use explicitly labelled
+SWMM input without adding links between components. The historic synthetic benchmark uses an assumed free boundary at one endpoint. Linked components without a verified outfall use explicitly labelled
 closed terminal junction boundaries; isolated terrain candidates remain
 excluded because they have no P4 hydraulic link to represent.
 """
@@ -12,15 +11,17 @@ from __future__ import annotations
 import argparse
 import json
 import math
-from collections import Counter, deque
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import rasterio
 from rasterio.warp import transform as project_points
 
+from uuid import UUID, uuid4
+from build_drainage_network import validate_collections
 from process_dem import BUFFERED_TIF
-from run_manifest import checksum
+from run_manifest import checksum, simulation_run
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -36,35 +37,11 @@ METADATA_PATH = METADATA_DIR / "component_assessment.json"
 MAPPING_PATH = METADATA_DIR / "p4_to_swmm_mapping.json"
 COVERAGE_PATH = METADATA_DIR / "subcatchment_coverage.json"
 SUBCATCHMENT_GEOJSON_PATH = METADATA_DIR / "subcatchments.geojson"
-SCRIPT_VERSION = "p5-swmm-model-builder-2.1.0"
+SCRIPT_VERSION = "p5-swmm-model-builder-3.0.0"
 
 
 def load_json(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
-
-
-def components(node_ids: list[str], links: list[dict]) -> list[list[str]]:
-    adjacency = {node_id: set() for node_id in node_ids}
-    for link in links:
-        if link["from_node"] in adjacency and link["to_node"] in adjacency:
-            adjacency[link["from_node"]].add(link["to_node"])
-            adjacency[link["to_node"]].add(link["from_node"])
-    unseen = set(adjacency)
-    result = []
-    while unseen:
-        start = min(unseen)
-        queue = deque([start])
-        unseen.remove(start)
-        component = []
-        while queue:
-            current = queue.popleft()
-            component.append(current)
-            for neighbour in sorted(adjacency[current]):
-                if neighbour in unseen:
-                    unseen.remove(neighbour)
-                    queue.append(neighbour)
-        result.append(sorted(component))
-    return sorted(result, key=lambda item: item[0])
 
 
 def parse_storm(path: Path) -> dict:
@@ -73,11 +50,16 @@ def parse_storm(path: Path) -> dict:
     if storm.get("source") != "synthetic_test":
         raise ValueError("P5 fixture must remain explicitly labelled synthetic_test")
     timestep = float(storm.get("timestep_seconds", 0))
-    if timestep <= 0 or storm.get("units") != "mm_per_timestep" or not records:
-        raise ValueError("Synthetic storm requires positive timestep, mm_per_timestep units and records")
-    for record in records:
+    if timestep != 300 or storm.get("units") != "mm_per_timestep" or not records:
+        raise ValueError("Synthetic storm requires 300-second timestep, mm_per_timestep units and records")
+    start = datetime.fromisoformat(records[0]["timestamp"].replace("Z", "+00:00"))
+    for i, record in enumerate(records):
+        stamp = datetime.fromisoformat(record["timestamp"].replace("Z", "+00:00"))
+        if (stamp.utcoffset() != timedelta(0) or stamp.second or stamp.microsecond
+                or stamp != start + timedelta(seconds=i*timestep)):
+            raise ValueError("Synthetic storm requires consecutive UTC five-minute intervals")
         value = record.get("rainfall_mm")
-        if not isinstance(value, (int, float)) or value < 0:
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
             raise ValueError("Synthetic storm rainfall must be finite and non-negative")
     return storm
 
@@ -92,8 +74,8 @@ def hours_to_days(hours: float) -> float:
 
 
 def fmt(value: float | int | None) -> str:
-    if value is None:
-        return "0"
+    if value is None or not math.isfinite(value):
+        raise ValueError(f"Missing or nonfinite SWMM input: {value}")
     return f"{float(value):.6f}".rstrip("0").rstrip(".")
 
 
@@ -200,10 +182,10 @@ def component_audit(component_id: str, component: list[str], component_links: li
         status = "simulated"
         exclusion_reason = None
         suitable = True
-        boundary_type = "verified_outfall" if contains_outfall else "closed_terminal_junction"
+        boundary_type = "assumed_free_outfall" if contains_outfall else "closed_terminal_junction"
         boundary_nodes = [outfall_id] if contains_outfall else sorted(node_id for node_id in component if degree[node_id] == 1)
         if not boundary_nodes:
-            boundary_nodes = [component[0]]
+            raise ValueError(f"{component_id} has no terminal node for the configured benchmark boundary")
     elif terrain_orphans and not linked:
         status = "excluded"
         exclusion_reason = "isolated terrain-inferred candidate; no P4 hydraulic link or verified outfall"
@@ -246,28 +228,147 @@ def component_audit(component_id: str, component: list[str], component_links: li
         "status": status,
         "boundary_type": boundary_type,
         "boundary_node_ids": boundary_nodes,
-        "boundary_source": "observed_source_backed" if boundary_type == "verified_outfall" else ("model_assumption" if boundary_type else None),
+        "boundary_source": "model_assumption" if boundary_type else None,
         "exclusion_reason": exclusion_reason,
     }
 
 
+MODEL_INPUTS = [NODES_PATH, LINKS_PATH, STORM_PATH, BUFFERED_TIF]
+
+
+def network_inputs(p4_run):
+    if p4_run is None:
+        return NODES_PATH, LINKS_PATH, []
+    run = ROOT / "data/runs" / str(UUID(p4_run))
+    manifest = run / "manifest.json"
+    record = load_json(manifest)
+    if record["run_id"] != run.name or record["stage"] != "P4" or record["status"] != "succeeded":
+        raise ValueError(f"Expected a successful P4 validation manifest at {manifest}")
+    hashes = {item["path"]: item["sha256"] for item in record["outputs"]}
+    nodes, links = (run / "validation" / p.name for p in (NODES_PATH, LINKS_PATH))
+    for path in (nodes, links):
+        if checksum(path) != hashes.get(path.relative_to(ROOT).as_posix()):
+            raise ValueError(f"P4 validation manifest checksum mismatch for {path.name}")
+    return nodes, links, [manifest]
+
+
+def validate_configuration(config):
+    routing = config["routing"]
+    params = config["model_assumptions"]
+    supported = {"method": "DYNWAVE", "flow_units": "CMS", "report_timestep_seconds": 300}
+    if (any(routing.get(k) != v for k, v in supported.items())
+            or type(routing["allow_ponding"]) is not bool
+            or type(routing["hydraulic_timestep_seconds"]) is not int
+            or not 1 <= routing["hydraulic_timestep_seconds"] <= 300):
+        raise ValueError("Unsupported routing configuration for CMS five-minute benchmark")
+    expected = {"source": "model_assumption", "conduit_shape": "CIRCULAR", "infiltration_method": "HORTON",
+                "outfall_type": "FREE", "outfall_flap_gate": "NO", "closed_terminal_boundary_type": "closed_terminal_junction",
+                "closed_terminal_boundary_source": "model_assumption",
+                "subcatchment_strategy": "full_canonical_bbox_grid_routed_to_nearest_p4_simulated_junction"}
+    if any(params.get(k) != v for k, v in expected.items()):
+        raise ValueError("Unsupported benchmark hydraulic assumptions or boundary configuration")
+    positive = ("conduit_diameter_m", "conduit_roughness_manning_n", "junction_max_depth_m",
+                "subcatchment_width_m", "impervious_roughness_n", "pervious_roughness_n",
+                "horton_dry_time_hours", "prototype_subcatchment_grid_cell_size_m", "invert_offset_below_ground_m")
+    nonnegative = ("conduit_inlet_offset_m", "conduit_outlet_offset_m", "initial_link_flow_cms", "junction_initial_depth_m",
+                   "junction_surcharge_depth_m", "junction_ponded_area_m2", "impervious_storage_mm",
+                   "pervious_storage_mm", "horton_max_rate_mm_per_hour", "horton_min_rate_mm_per_hour",
+                   "horton_decay_per_hour", "subcatchment_slope_percent", "impervious_percent", "percent_zero_impervious",
+                   "full_area_max_residual_fraction", "full_area_min_coverage_fraction")
+    for key in (*positive, *nonnegative):
+        value = params.get(key)
+        if type(value) not in (float, int) or not math.isfinite(value) or value < 0 or (key in positive and value == 0):
+            raise ValueError(f"Invalid hydraulic parameter {key}: {value}")
+    if (max(params["impervious_percent"], params["percent_zero_impervious"]) > 100
+            or params["horton_min_rate_mm_per_hour"] > params["horton_max_rate_mm_per_hour"]
+            or params["junction_initial_depth_m"] > params["junction_max_depth_m"]
+            or not 0 < params["full_area_min_coverage_fraction"] <= 1
+            or params["full_area_max_residual_fraction"] > 1):
+        raise ValueError("Inconsistent benchmark hydraulic parameter ranges")
+    if config["public_crs"] != "EPSG:4326" or config["working_crs"] != "EPSG:32643":
+        raise ValueError("Unsupported P5 coordinate reference systems")
+    for field, path in (("p4_nodes", NODES_PATH), ("p4_links", LINKS_PATH), ("rainfall_fixture", STORM_PATH),
+                        ("canonical_study_area", AREA_PATH)):
+        if ROOT / config[field] != path:
+            raise ValueError(f"Unsupported configured input path for {field}")
+
+
+def validate_model_rows(lines, junction_ids, outfall_id, model_links, cells):
+    """Cross-check serialized engine identifiers and endpoints against validated P4."""
+    sections = {}
+    for line in lines:
+        line = line.partition(";")[0].strip()
+        if line.startswith("["):
+            rows = sections.setdefault(line, [])
+        elif line:
+            rows.append(line.split())
+
+    def indexed(section, expected):
+        rows = sections[section]
+        result = {row[0]: row[1:] for row in rows}
+        if len(rows) != len(result) or set(result) != set(expected):
+            raise ValueError(f"Inconsistent or duplicate SWMM identifiers in {section}")
+        return result
+
+    indexed("[JUNCTIONS]", junction_ids)
+    indexed("[OUTFALLS]", [outfall_id])
+    conduits = indexed("[CONDUITS]", model_links)
+    sections_by_link = indexed("[XSECTIONS]", model_links)
+    for key, link in model_links.items():
+        start, end, length, roughness, *offsets = conduits[key]
+        if ([start, end] != [link["from_node"], link["to_node"]] or start not in junction_ids
+                or (end not in junction_ids and end != outfall_id) or start == end
+                or min(float(length), float(roughness), float(sections_by_link[key][1])) <= 0):
+            raise ValueError(f"Invalid serialized SWMM conduit {key}")
+    destinations = {c["subcatchment_id"]: c["outlet_node_id"] for c in cells}
+    for key, row in indexed("[SUBCATCHMENTS]", destinations).items():
+        if row[1] != destinations[key] or row[1] not in junction_ids:
+            raise ValueError(f"Invalid SWMM subcatchment outlet {key}")
+
+
 def build_model() -> dict:
+    run_id = str(uuid4())
+    folder = ROOT / "data/runs" / run_id
+    with simulation_run(ROOT, "P5-preparation", MODEL_INPUTS, [folder/"models", folder/"metadata"],
+                        [AREA_PATH, CONFIG_PATH], run_id=run_id):
+        return prepare_model(folder)
+
+
+def prepare_model(folder, routing_step=None, nodes_path=NODES_PATH, links_path=LINKS_PATH) -> dict:
     config = load_json(CONFIG_PATH)
     area = load_json(AREA_PATH)
-    previous_coverage = load_json(COVERAGE_PATH) if COVERAGE_PATH.exists() else {}
+    validate_configuration(config)
+    max_step = config["routing"]["hydraulic_timestep_seconds"] if routing_step is None else routing_step
+    if type(max_step) is not int or not 1 <= max_step <= config["routing"]["report_timestep_seconds"]:
+        raise ValueError("Maximum routing step must be positive whole seconds within the reporting interval")
+    model_path = folder / "models" / MODEL_PATH.name
+    metadata_dir = folder / "metadata"
+    metadata_dir.mkdir(parents=True, exist_ok=False)
+    coverage_path = metadata_dir / COVERAGE_PATH.name
+    mapping_path = metadata_dir / MAPPING_PATH.name
     if area.get("crs") != "EPSG:4326":
         raise ValueError("Canonical study area must remain EPSG:4326")
-    node_features = load_json(NODES_PATH)["features"]
-    link_features = load_json(LINKS_PATH)["features"]
+    node_collection, link_collection = load_json(nodes_path), load_json(links_path)
+    audit = validate_collections(area, node_collection, link_collection)
+    node_features, link_features = node_collection["features"], link_collection["features"]
     storm = parse_storm(STORM_PATH)
     nodes = {feature["properties"]["node_id"]: feature["properties"] | {"coordinates": feature["geometry"]["coordinates"], "geometry": feature["geometry"]} for feature in node_features}
     links = [feature["properties"] | {"coordinates": feature["geometry"]["coordinates"], "geometry": feature["geometry"]} for feature in link_features]
     node_ids = sorted(nodes)
-    graph_components = components(node_ids, links)
+    graph_components = audit["connected_components"]["members"]
     outfall_candidates = [node_id for node_id, node in nodes.items() if node.get("node_type") == "outfall" and node.get("status") == "outfall_candidate"]
-    if len(outfall_candidates) != 1:
+    if outfall_candidates != [config["model_assumptions"]["benchmark_outfall_candidate_id"]]:
         raise ValueError(f"Expected exactly one P4 outfall candidate, found {outfall_candidates}")
     outfall_id = outfall_candidates[0]
+    if outfall_id not in audit["degree_one_nodes"]:
+        raise ValueError("Benchmark free boundary must be a terminal node")
+    for node in nodes.values():
+        if node.get("invert_elevation_m") is not None or node.get("capacity_m3s") is not None:
+            raise ValueError(f"Review benchmark assumptions against hydraulic attributes at {node['node_id']}")
+    for link in links:
+        fields = ("slope", "width_m", "diameter_m", "capacity_m3s", "invert_elevation_m", "roughness_manning_n")
+        if any(link.get(field) is not None for field in fields):
+            raise ValueError(f"Review benchmark assumptions against hydraulic attributes on {link['link_id']}")
     component_by_node = {}
     assessments = []
     for index, component in enumerate(graph_components, start=1):
@@ -326,8 +427,8 @@ def build_model() -> dict:
         f"END_DATE {end_date}",
         f"END_TIME {end_time}",
         "REPORT_STEP 00:05:00",
-        f"WET_STEP 00:00:{int(config['routing']['hydraulic_timestep_seconds']):02d}",
-        f"ROUTING_STEP 00:00:{int(config['routing']['hydraulic_timestep_seconds']):02d}",
+        f"WET_STEP {timedelta(seconds=config['routing']['hydraulic_timestep_seconds'])}",
+        f"ROUTING_STEP {timedelta(seconds=max_step)}",
         "ALLOW_PONDING YES" if config["routing"]["allow_ponding"] else "ALLOW_PONDING NO",
         "",
         "[EVAPORATION]",
@@ -355,7 +456,7 @@ def build_model() -> dict:
         lines.append(f"{node['node_id']} {fmt(invert)} {fmt(assumptions['junction_max_depth_m'])} {fmt(assumptions['junction_initial_depth_m'])} {fmt(assumptions['junction_surcharge_depth_m'])} {fmt(assumptions['junction_ponded_area_m2'])}")
     outfall = nodes[outfall_id]
     outfall_invert = float(outfall["ground_elevation_m"]) - invert_offset
-    lines.extend(["", ";; Verified P4 outfall", "[OUTFALLS]", ";;Name Elevation Type Gated", f"{outfall_id} {fmt(outfall_invert)} {assumptions['outfall_type']} {assumptions['outfall_flap_gate']}", "", ";; Components without a verified outfall use closed terminal junctions; no SWMM outfall is fabricated.", "[CONDUITS]", ";;Name FromNode ToNode Length Roughness InOffset OutOffset InitFlow MaxFlow"])
+    lines.extend(["", ";; Synthetic benchmark FREE boundary; receiving water unknown", "[OUTFALLS]", ";;Name Elevation Type Gated", f"{outfall_id} {fmt(outfall_invert)} {assumptions['outfall_type']} {assumptions['outfall_flap_gate']}", "", ";; Components without a verified outfall use closed terminal junctions; no SWMM outfall is fabricated.", "[CONDUITS]", ";;Name FromNode ToNode Length Roughness InOffset OutOffset InitFlow MaxFlow"])
     for link in model_links:
         lines.append(f"{link['link_id']} {link['from_node']} {link['to_node']} {fmt(link['length_m'])} {fmt(assumptions['conduit_roughness_manning_n'])} {fmt(assumptions['conduit_inlet_offset_m'])} {fmt(assumptions['conduit_outlet_offset_m'])} {fmt(assumptions['initial_link_flow_cms'])} 0")
     lines.extend(["", "[XSECTIONS]", ";;Link Shape Geom1 Geom2 Geom3 Geom4 Barrels"])
@@ -378,38 +479,25 @@ def build_model() -> dict:
     for link in model_links:
         lines.append(f"LINK {link['link_id']} p4_{component_by_node[link['from_node']]}")
     lines.append("")
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    MODEL_PATH.write_text("\n".join(lines), encoding="utf-8")
+    validate_model_rows(lines, {n["node_id"] for n in junctions}, outfall_id, model_link_by_id, subcatchments)
+    model_path.parent.mkdir(parents=True, exist_ok=False)
+    model_path.write_text("\n".join(lines), encoding="utf-8")
     coverage["processing_date_utc"] = datetime.now(timezone.utc).isoformat()
-    coverage["model_file"] = str(MODEL_PATH.relative_to(ROOT)).replace("\\", "/")
+    coverage["model_file"] = str(model_path.relative_to(ROOT)).replace("\\", "/")
     storm_total_mm = sum(float(record["rainfall_mm"]) for record in storm["records"])
-    previous_rainfall_validation = previous_coverage.get("rainfall_validation", {})
-    previous_actual_volume = previous_rainfall_validation.get("actual_swmm_rainfall_volume_m3")
-    try:
-        actual_swmm_rainfall_volume = float(previous_actual_volume)
-        if not math.isfinite(actual_swmm_rainfall_volume):
-            actual_swmm_rainfall_volume = None
-    except (TypeError, ValueError):
-        actual_swmm_rainfall_volume = None
-    rainfall_difference = (
-        storm_total_mm / 1000.0 * float(coverage["modeled_subcatchment_area_m2"])
-        - actual_swmm_rainfall_volume
-        if actual_swmm_rainfall_volume is not None
-        else None
-    )
     coverage["rainfall_validation"] = {
         "source": storm["source"],
         "total_rainfall_mm": storm_total_mm,
         "expected_rainfall_volume_m3": storm_total_mm
         / 1000.0
         * float(coverage["modeled_subcatchment_area_m2"]),
-        "actual_swmm_rainfall_volume_m3": actual_swmm_rainfall_volume,
-        "difference_m3": rainfall_difference,
-        "difference_is_report_rounding": abs(rainfall_difference) <= 100.0 if rainfall_difference is not None else None,
-        "note": "The authoritative SWMM report value is written by scripts/data/run_swmm.py and preserved when the model is rebuilt.",
+        "actual_swmm_rainfall_volume_m3": None,
+        "difference_m3": None,
+        "difference_is_report_rounding": None,
+        "note": "The authoritative SWMM report value is written by scripts/data/run_swmm.py.",
     }
-    COVERAGE_PATH.write_text(json.dumps(coverage, indent=2) + "\n", encoding="utf-8")
-    SUBCATCHMENT_GEOJSON_PATH.write_text(json.dumps(subcatchment_geojson, indent=2) + "\n", encoding="utf-8")
+    coverage_path.write_text(json.dumps(coverage, indent=2) + "\n", encoding="utf-8")
+    (metadata_dir / SUBCATCHMENT_GEOJSON_PATH.name).write_text(json.dumps(subcatchment_geojson, indent=2) + "\n", encoding="utf-8")
 
     mapping_nodes = []
     excluded_nodes = []
@@ -424,6 +512,9 @@ def build_model() -> dict:
             excluded_nodes.append({"p4_id": node_id, "swmm_id": None, "source": node.get("source"), "component_id": component_id, "feature_type": node.get("node_type"), "status": "excluded", "exclusion_reason": assessment["exclusion_reason"]})
     mapping_links = [{"p4_id": link["link_id"], "swmm_id": link["link_id"], "source": link.get("source"), "component_id": component_by_node[link["from_node"]], "feature_type": "conduit", "status": "mapped", "p4_from_node": link["from_node"], "p4_to_node": link["to_node"], "swmm_from_node": model_link_by_id[link["link_id"]]["from_node"], "swmm_to_node": model_link_by_id[link["link_id"]]["to_node"], "length_m": link.get("length_m"), "direction_source": link.get("direction_status")} for link in sorted(links, key=lambda item: item["link_id"])]
     mapping = {
+        "p4_audit": audit,
+        "hydraulic_parameters": assumptions,
+        "receiving_water": None,
         "ground_elevation_dem": BUFFERED_TIF.relative_to(ROOT).as_posix(),
         "ground_elevation_dem_sha256": checksum(BUFFERED_TIF),
         "processing_script": SCRIPT_VERSION,
@@ -435,30 +526,38 @@ def build_model() -> dict:
         "coverage": {"mapped_p4_nodes": len(mapping_nodes), "excluded_p4_nodes": len(excluded_nodes), "mapped_p4_links": len(mapping_links), "excluded_p4_links": 0, "all_p4_features_accounted_for": len(mapping_nodes) + len(excluded_nodes) == len(node_ids) and len(mapping_links) == len(links)},
         "no_artificial_links": True,
     }
-    METADATA_DIR.mkdir(parents=True, exist_ok=True)
-    MAPPING_PATH.write_text(json.dumps(mapping, indent=2) + "\n", encoding="utf-8")
+    for row in mapping_links:
+        start, end = row["swmm_from_node"], row["swmm_to_node"]
+        inlet = nodes[start]["ground_elevation_m"] - invert_offset + assumptions["conduit_inlet_offset_m"]
+        outlet = nodes[end]["ground_elevation_m"] - invert_offset + assumptions["conduit_outlet_offset_m"]
+        row.update(model_inlet_invert_m=inlet, model_outlet_invert_m=outlet,
+                   model_slope_m_m=(inlet-outlet)/row["length_m"], hydraulic_source="model_assumption",
+                   measured_conduit_slope_m_m=None)
+
+    mapping_path.write_text(json.dumps(mapping, indent=2) + "\n", encoding="utf-8")
     assessment_payload = {
         "processing_script": SCRIPT_VERSION,
         "processing_date_utc": datetime.now(timezone.utc).isoformat(),
         "p4_totals": {"nodes": len(node_ids), "links": len(links), "components": len(graph_components)},
         "outfall_candidate": outfall_id,
+        "maximum_routing_step_seconds": max_step,
         "simulated_component_ids": [item["component_id"] for item in simulated_assessments],
         "excluded_component_ids": [item["component_id"] for item in assessments if item["status"] == "excluded"],
         "simulated_node_ids": simulated_node_ids,
         "simulated_link_ids": simulated_link_ids,
         "simulated_totals": {"components": len(simulated_assessments), "nodes": len(simulated_node_ids), "links": len(simulated_link_ids)},
         "excluded_totals": {"components": len(assessments) - len(simulated_assessments), "nodes": len(excluded_nodes), "links": 0},
-        "boundary_totals": {"verified_outfalls": 1, "closed_terminal_component_boundaries": sum(item["boundary_type"] == "closed_terminal_junction" for item in simulated_assessments), "closed_terminal_nodes": sum(len(item["boundary_node_ids"]) for item in simulated_assessments if item["boundary_type"] == "closed_terminal_junction")},
+        "boundary_totals": {"verified_outfalls": 0, "assumed_free_outfalls": 1, "closed_terminal_component_boundaries": sum(item["boundary_type"] == "closed_terminal_junction" for item in simulated_assessments), "closed_terminal_nodes": sum(len(item["boundary_node_ids"]) for item in simulated_assessments if item["boundary_type"] == "closed_terminal_junction")},
         "components": assessments,
         "direction_adjustments": direction_adjustments,
         "mapping": {"junction": "SWMM JUNCTIONS", "outfall_candidate": "SWMM OUTFALLS", "drainage_link": "SWMM CONDUITS + XSECTIONS", "closed_terminal_component": "SWMM junctions with no fabricated outfall; boundary is model_assumption", "terrain_inferred_inlet_candidates": "excluded until a verified association/coupling stage"},
         "exclusion_policy": "All valid P4 linked components are simulated. A P4 component is excluded only when it has no usable link or invalid geometry/topology; isolated terrain candidates are not converted into hydraulic infrastructure.",
-        "model_file": str(MODEL_PATH.relative_to(ROOT)).replace("\\", "/"),
-        "mapping_file": str(MAPPING_PATH.relative_to(ROOT)).replace("\\", "/"),
-        "subcatchment_coverage_file": str(COVERAGE_PATH.relative_to(ROOT)).replace("\\", "/"),
+        "model_file": str(model_path.relative_to(ROOT)).replace("\\", "/"),
+        "mapping_file": str(mapping_path.relative_to(ROOT)).replace("\\", "/"),
+        "subcatchment_coverage_file": str(coverage_path.relative_to(ROOT)).replace("\\", "/"),
         "assumption_source": "model_assumption",
     }
-    METADATA_PATH.write_text(json.dumps(assessment_payload, indent=2) + "\n", encoding="utf-8")
+    (metadata_dir / METADATA_PATH.name).write_text(json.dumps(assessment_payload, indent=2) + "\n", encoding="utf-8")
     return assessment_payload
 
 

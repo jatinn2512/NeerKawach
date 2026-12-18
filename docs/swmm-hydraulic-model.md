@@ -12,18 +12,18 @@ The hydraulic engine is EPA Storm Water Management Model (SWMM), accessed throug
 
 All 31 P4 components containing valid LineString drainage links are simulated independently in one SWMM input. This represents all 76 non-orphan P4 nodes and all 45 P4 links. Components are not joined to one another; no municipal pipe, junction, or connection is fabricated.
 
-The sole P4 outfall candidate, `drn_n_00033`, remains the only verified SWMM outfall. The other 30 linked components have no verified outfall. They retain their existing junctions and conduits and use an explicitly labelled `closed_terminal_junction` model boundary at their P4 terminal nodes. This is a hydraulic boundary assumption, not a claim about a real BBMP outfall.
+The sole P4 outfall candidate, `drn_n_00033`, supplies the existing synthetic benchmark’s assumed FREE boundary. Its location derives from proximity to the study-area centre. Receiving-water connectivity and stage are unknown. The other 30 linked components have no verified outfall. They retain their existing junctions and conduits and use an explicitly labelled `closed_terminal_junction` model boundary at their P4 terminal nodes. This is a hydraulic boundary assumption, not a claim about a real BBMP outfall.
 
-The remaining 15 components are single-node terrain-inferred candidates with no P4 link. They are excluded because there is no defensible hydraulic feature to represent. Each exclusion is recorded in `data/swmm/metadata/component_assessment.json`.
+The remaining 15 components are single-node terrain-inferred candidates with no P4 link. They are excluded because there is no defensible hydraulic feature to represent. Each exclusion is recorded in `data/runs/<UUID>/metadata/component_assessment.json`.
 
-`data/swmm/metadata/p4_to_swmm_mapping.json` contains an explicit record for every P4 feature:
+`data/runs/<UUID>/metadata/p4_to_swmm_mapping.json` contains an explicit record for every P4 feature:
 
 - mapped P4 junctions → SWMM `JUNCTIONS`;
-- the verified P4 outfall candidate → SWMM `OUTFALLS`;
+- the explicitly assumed benchmark boundary → SWMM `OUTFALLS`;
 - mapped P4 drainage links → SWMM `CONDUITS` and `XSECTIONS`;
 - isolated terrain candidates → documented excluded-node records.
 
-The mapping preserves P4 IDs, SWMM IDs, provenance, component membership, endpoints, geometry direction, and status. The one P4 link whose source direction placed the verified outfall upstream is reversed in the SWMM representation so the outfall is downstream; this is recorded as a model assumption and does not alter P4.
+The mapping preserves P4 IDs, SWMM IDs, provenance, component membership, endpoints, geometry direction, and status. The one P4 link whose source direction placed the benchmark boundary upstream is reversed in the SWMM representation so the outfall is downstream; this is recorded as a model assumption and does not alter P4.
 
 ## Full canonical rainfall coverage
 
@@ -40,9 +40,9 @@ The corrected strategy is a deterministic regular 9 × 9 grid over the exact can
 - gap area: 0 m²;
 - overlap area: 0 m².
 
-Each grid cell routes lateral runoff directly to the nearest existing simulated P4 junction by centroid distance. This is an explicit `prototype_subcatchment` allocation. It does not create a pipe, link, outfall, or verified drainage connection, and it is not an official BBMP catchment delineation. Every cell records `verified_drainage_connection: false` and `prototype_boundary_source: model_assumption` in `data/swmm/metadata/subcatchment_coverage.json`.
+Each grid cell routes lateral runoff directly to the nearest existing simulated P4 junction by centroid distance. This is an explicit `prototype_subcatchment` allocation. It does not create a pipe, link, outfall, or verified drainage connection, and it is not an official BBMP catchment delineation. Every cell records `verified_drainage_connection: false` and `prototype_boundary_source: model_assumption` in `data/runs/<UUID>/metadata/subcatchment_coverage.json`.
 
-The independent coverage audit is stored in `data/swmm/metadata/subcatchment_coverage.json`; its GeoJSON representation is `data/swmm/metadata/subcatchments.geojson`.
+The independent coverage audit is stored in `data/runs/<UUID>/metadata/subcatchment_coverage.json`; its GeoJSON representation is `data/runs/<UUID>/metadata/subcatchments.geojson`.
 
 ## Observed values and model assumptions
 
@@ -58,7 +58,7 @@ The following values are therefore explicit assumptions in `config/swmm_model.js
 - closed terminal boundary for linked components without verified outfalls;
 - 75% impervious area and the documented roughness/storage parameters;
 - Horton infiltration;
-- free, ungated boundary for the sole verified outfall.
+- free, ungated boundary at the configured benchmark endpoint.
 
 The model uses metres for elevations, depths, diameters, widths, offsets and lengths. Ponded area uses square metres. Slope, imperviousness and zero-impervious area use percentages. The configuration expresses Horton infiltration rates in mm/h, decay in h⁻¹ and dry time in hours. The generator divides dry time by 24 once for the SWMM infiltration row. Application and hydraulic timing use seconds, flow uses m³/s and fixture rain is mm per interval. [Phase 1 verification](../NEERKAWACH_PHASE_1_REPORT.md)
 
@@ -91,7 +91,7 @@ The run produces 836 node rows (76 nodes × 11 report times), 495 link rows (45 
 
 ## Maximum-node audit
 
-The corrected Bellandur fixture peaks at `drn_n_00044` in `component_020`. The five-minute series reaches 40.3267001 m and the internal hydraulic peak reaches 42.4026117 m. The model records its assumptions with the result. [Maximum-node audit](../data/swmm/results/swmm_summary.json)
+The corrected Bellandur fixture peaks at `drn_n_00044` in `component_020`. The five-minute series reaches 40.3267001 m and the internal hydraulic peak reaches 42.4026117 m. The model records its assumptions with the result. [Maximum-node audit](../data/runs/7bceb050-e2ae-4409-a5fe-8387d9b9e932/results/swmm_summary.json)
 
 - P4 source: `government_dataset`;
 - P4 ground elevation: 875.0 m;
@@ -108,7 +108,7 @@ The junction uses an 874 m invert, 2 m maximum depth, zero initial depth, 0.5 m 
 
 ## Water balance and diagnostics
 
-`data/swmm/results/p5_water_balance.json` extracts the SWMM runoff and flow-routing continuity tables in cubic metres and retains PySWMM API diagnostics separately. The current full-area synthetic run reports:
+`data/runs/<UUID>/results/p5_water_balance.json` extracts the SWMM runoff and flow-routing continuity tables in cubic metres and retains PySWMM API diagnostics separately. The current full-area synthetic run reports:
 
 - total precipitation: 192,320 m³;
 - infiltration loss: 23,950 m³;
@@ -123,45 +123,47 @@ The report-derived displayed residuals are preserved as `computed_residual_m3_fr
 
 The two continuity sections are not interchangeable. Runoff Quantity Continuity is the cumulative watershed rainfall/loss accounting plus final subcatchment storage. Flow Routing Continuity is the cumulative routing inflow/outflow accounting plus initial and final routing storage. The JSON report records the exact source section, unit, cumulative versus final-state meaning, and SWMM rounding status for every volume. A positive node flooding time series does not necessarily equal routing `Flooding Loss`: with `ALLOW_PONDING YES`, water can remain as retained ponded routing storage.
 
-Thirty linked components use the `closed_terminal_junction` boundary assumption. The per-component audit in `data/swmm/results/p5_validation.json` records component ID, boundary nodes, connected links, assigned subcatchments, maximum depth, final storage, and the reason retained storage is expected. This preserves the P4 topology without inventing real outfalls; accumulation and flooding in those components are explicitly assumption-driven.
+Thirty linked components use the `closed_terminal_junction` boundary assumption. The per-component audit in `data/runs/<UUID>/results/p5_validation.json` records component ID, boundary nodes, connected links, assigned subcatchments, maximum depth, final storage, and the reason retained storage is expected. This preserves the P4 topology without inventing real outfalls; accumulation and flooding in those components are explicitly assumption-driven.
 
 ## Outputs and reproducible commands
 
-Generate the model, full-area subcatchments, component audit, and mapping:
+A preparation-only run writes the model, subcatchments, component audit and mapping to its own UUID directory.
 
 ```text
 python scripts/data/build_swmm_model.py
 ```
 
-Run SWMM through PySWMM:
+The runner validates P4 and prepares a fresh model in the execution directory. Supply the UUID from the P4 audit to pin the node and link files by checksum.
 
 ```text
-python scripts/data/run_swmm.py
+python scripts/data/run_swmm.py --p4-run <P4-UUID>
 ```
 
 Run the P5 tests:
 
 ```text
-python -m unittest discover -s scripts/data -p "test_*.py"
+python -m pytest -p no:cacheprovider scripts/data/test_drainage_network.py scripts/data/test_swmm.py -q
 ```
 
-Important outputs:
+For a timestep sensitivity run, add `--routing-step 15` or `--routing-step 5`. The wet-weather runoff step stays at 30 s. The output binary supplies the link reporting velocity. The engine report supplies integrated external outflow and the fraction of steps failing to converge. The latter requires separate review even for a run with passing execution checks. [Measured timestep comparison](phase-3-task-3.4-3.5.md)
 
-- `data/swmm/models/bellandur_prototype.inp` — generated SWMM model;
-- `data/swmm/metadata/component_assessment.json` — 46-component audit;
-- `data/swmm/metadata/p4_to_swmm_mapping.json` — complete P4 mapping/exclusion ledger;
-- `data/swmm/metadata/subcatchment_coverage.json` — independent full-area coverage audit;
-- `data/swmm/metadata/subcatchments.geojson` — full-area subcatchment geometries;
-- `data/swmm/results/node_timeseries.csv`;
-- `data/swmm/results/link_timeseries.csv`;
-- `data/swmm/results/outfall_timeseries.csv`;
-- `data/swmm/results/component_summary.json`;
-- `data/swmm/results/p5_water_balance.json`;
-- `data/swmm/results/swmm_summary.json`;
-- `data/swmm/results/p5_validation.json`;
-- `data/swmm/results/preview/p5_network_qa.geojson`;
-- `data/swmm/results/preview/p5_simulation_qa.geojson`;
-- `data/swmm/results/preview/p5_subcatchments_qa.geojson`.
+Files for each execution appear under its run UUID.
+
+- `data/runs/<UUID>/models/bellandur_prototype.inp` — generated SWMM model;
+- `data/runs/<UUID>/metadata/component_assessment.json` — 46-component audit;
+- `data/runs/<UUID>/metadata/p4_to_swmm_mapping.json` — complete P4 mapping/exclusion ledger;
+- `data/runs/<UUID>/metadata/subcatchment_coverage.json` — independent full-area coverage audit;
+- `data/runs/<UUID>/metadata/subcatchments.geojson` — full-area subcatchment geometries;
+- `data/runs/<UUID>/results/node_timeseries.csv`;
+- `data/runs/<UUID>/results/link_timeseries.csv`;
+- `data/runs/<UUID>/results/outfall_timeseries.csv`;
+- `data/runs/<UUID>/results/component_summary.json`;
+- `data/runs/<UUID>/results/p5_water_balance.json`;
+- `data/runs/<UUID>/results/swmm_summary.json`;
+- `data/runs/<UUID>/results/p5_validation.json`;
+- `data/runs/<UUID>/results/preview/p5_network_qa.geojson`;
+- `data/runs/<UUID>/results/preview/p5_simulation_qa.geojson`;
+- `data/runs/<UUID>/results/preview/p5_subcatchments_qa.geojson`.
 
 ## Validation and limitations
 
