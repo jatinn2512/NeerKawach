@@ -1,16 +1,19 @@
 # P3 spatial runoff for Bellandur
 
+The final Windows-account verification passed. [Task 3.4 completion report](phase-3-task-3.4-final.md)
+
 The spatial parameter set covers 8,914 valid 30 m cells (8.0226 km²) on the buffered EPSG:32643 working DEM. SoilGrids provides surface texture at 4,842 cell centres. The remaining 4,072 contain 2.272 km² of mapped pervious area, or 37.35% of the mapped pervious total. For the September 2022 event, changing the infiltration assumption on that area moves final storage from 18,315 to 8,579 m³ and domain peak depth from 0.5730 to 0.4195 m. These are sensitivity results. Predictive accuracy requires field observations.
 
 ## Coverage-gap resolution
 
 The earlier Task 3.4 bundle reported SoilGrids texture at 4,842 centres and 4,072 unsupported centres, including 2.272 km² (37.35%) of mapped pervious area. Its September 2022 `zero-credit` and `rainfall-limit` bounds produced 0.5730 m and 0.4195 m peaks, respectively. These remain historical sensitivity results, not calibration evidence.
 
-The prior acquisition code requested one hard-coded SoilGrids GeoTIFF (`tileSG-015-063_4-2.tif`) rather than reading the provider's VRT mosaic index and archiving every intersecting tile. It then reduced source support and source NoData to the same `NaN` value. Thus the published 4,072-cell gap cannot be attributed from the old manifest alone to genuine SoilGrids NoData, a missing neighbouring tile, or both. The raw SoilGrids archives and processed/run UUID directories referenced below are not present in this checkout, so the old count cannot be independently replayed here.
+The prior acquisition code requested one hard-coded SoilGrids GeoTIFF (`tileSG-015-063_4-2.tif`) rather than reading the provider's VRT mosaic index and archiving every intersecting tile. It then reduced source support and source NoData to the same `NaN` value. Thus the published 4,072-cell gap cannot be attributed from the old manifest alone to genuine SoilGrids NoData, a missing neighbouring tile, or both. The subsequent verification used a fresh, indexed archive of all seven soil layers.
 
 The revised acquisition reads each authoritative `property_depth_quantile.vrt`, archives every source tile whose VRT destination rectangle intersects the working DEM, and verifies that every valid DEM centre is geometrically covered by that tile set. Preparation now emits `soil_coverage.tif`: band 1 is geometric sand-tile coverage; band 2 is finite sand-property support; band 3 is provenance (`1` SoilGrids-supported/Pedotransfer-derived, `2` provider NoData/unknown capacity, `3` acquisition coverage failure/unknown capacity). Codes 2 and 3 are never converted into a conductivity. A fresh preparation is therefore a reproducible diagnosis: a nonzero code-3 count is an acquisition failure, while code 2 is source NoData.
 
-No additional raster was acquired in this checkout: the DEM, OSM extract, SoilGrids archive, temporal rainfall bundle and prior run manifests are ignored generated inputs and are absent. Downloading a convenience layer merely to produce a nominally complete raster would not be defensible. NRSC's public Indian Soil Dataset is 5 km, while the more detailed NBSS&LUP/Indian National Soil Grid is payment/access-request data rather than an openly downloadable analysis raster. Neither is a validated 30 m substitute. SoilGrids remains the appropriate source target: global 250 m model predictions, six standard depth intervals, CC BY 4.0, native Interrupted Goode Homolosine grid, and provider NoData retained. See [ISRIC SoilGrids](https://docs.isric.org/globaldata/soilgrids/) and [NRSC's Indian Soil Dataset](https://www.nrsc.gov.in/nrscnew/Apps_Earth_terre_More.php?lang_code=en).
+Across all 8,914 valid DEM centres the seven VRT selections cover the domain. The three sand layers jointly support 4,842 centres. All 4,072 remaining centres are provider NoData and zero centres fall outside the acquired tiles. The missing pervious area is 2,271,547 m². Indexed source directories coexist with older single-tile archives. Preparation checks the selected sources against the archived provider index. The independent verifier reconstructed land cover, native soil, runoff and storage for both runs. [Verification report](phase-3-task-3.4-3.5.md)
+
 
 ## Inputs and provenance
 

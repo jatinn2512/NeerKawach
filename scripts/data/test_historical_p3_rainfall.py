@@ -72,15 +72,17 @@ def test_invalid_mode_never_requests_synthetic_data(monkeypatch):
 @pytest.fixture(scope="module")
 def archive(tmp_path_factory):
     """Copy only published inputs into an isolated repo for write/failure tests."""
-    if not (ROOT/BUNDLE).is_file():
-        pytest.skip("Task 2.4 delivery unavailable")
+    replica = ROOT/"data/rainfall/temporal_replay"/BUNDLE.parent.name/BUNDLE.name
+    source = replica if replica.is_file() else ROOT/BUNDLE
+    if checksum(source) != "068d3d77a49c5602eb9e163e3e45e2a6e60cfeeaf7fac842b5cf1194af7469e9":
+        raise ValueError("Historical fixture requires the published Task 2.4 snapshot")
     root = tmp_path_factory.mktemp("historical")
-    shutil.copytree((ROOT/BUNDLE).parent, (root/BUNDLE).parent)
-    names = set(read(ROOT/BUNDLE)["input_sha256"])
+    shutil.copytree(source.parent, (root/BUNDLE).parent)
+    names = set(read(source)["input_sha256"])
     for name in names:
         destination = root/name
         destination.parent.mkdir(parents=True,exist_ok=True)
-        shutil.copyfile(ROOT/name,destination)
+        shutil.copyfile(hist.archive_input(ROOT, source, name),destination)
     return root
 
 

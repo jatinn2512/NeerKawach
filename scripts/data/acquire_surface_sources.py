@@ -112,13 +112,39 @@ def intersecting_vrt_tiles(vrt_path):
     return root, sorted(set(selected))
 
 
+def archive_directory(key, soil):
+    # Keep single-tile legacy archives immutable. A matching checksum on one
+    # legacy tile cannot establish that the provider mosaic was acquired.
+    original = RAW / key
+    if not soil:
+        return original
+    indexed = RAW / ("vrt_" + key)
+    if not indexed.exists() and (original / "source.json").exists():
+        if json.loads((original / "source.json").read_text(encoding="utf-8")).get("selected_vrt_sources"):
+            return original
+    return indexed
+
+
+def verify_tile_index(folder, key, record):
+    index = key + ".vrt"
+    url = soil_vrt_url(key)
+    if not any(item["file"] == index and item["url"] == url for item in record["files"]):
+        raise ValueError(f"Missing provider VRT record for {key}")
+    _, expected = intersecting_vrt_tiles(folder/index)
+    urls = sorted(item["url"] for item in record["files"] if item["file"].endswith(".tif"))
+    if expected != record.get("selected_vrt_sources") or urls != sorted(urljoin(url, p) for p in expected):
+        raise ValueError(f"Archive differs from VRT tile selection: {folder}")
+
+
 def acquire(key, url, soil):
-    target = RAW / key
+    target = archive_directory(key, soil)
     manifest = target / "source.json"
     if target.exists():
         record = json.loads(manifest.read_text(encoding="utf-8"))
         if any(checksum(target / item["file"]) != item["sha256"] for item in record["files"]):
             raise ValueError(f"Existing archive failed checksum verification: {target}")
+        if soil:
+            verify_tile_index(target, key, record)
         return manifest
     with publish_directory(target) as folder:
         path, origin = fetch(url, folder) if soil else native_cover_window(folder)

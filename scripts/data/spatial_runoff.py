@@ -67,11 +67,17 @@ def load_parameters(root, manifest, dem_path, scenario=None, missing_soil="zero-
                 or not np.allclose(pervious, expected, rtol=0, atol=1e-9)
                 or not np.allclose((direct+pervious)[valid], 1, rtol=0, atol=1e-9)
                 or np.any(rates < 0) or not np.isin(support, [0,1]).all() or np.any(rates[support==0] != 0)
-                or not np.isin(coverage[:,valid], [1,2,3]).all()
-                or not np.array_equal(support[idx], coverage[1])
-                or not np.array_equal((support[idx] == 1), coverage[2] == 1)
-                or np.any((coverage[2] == 2) & (coverage[0] != 1))):
+                or not np.isin(coverage[:2,valid], [0,1]).all()
+                or np.any(coverage[1] > coverage[0])
+                or np.any(support != coverage[1])
+                or not np.array_equal(coverage[2,valid], np.where(
+                    coverage[1,valid] == 1, 1, np.where(coverage[0,valid] == 1, 2, 3)))):
             raise ValueError("Invalid surface partition or soil capacity")
+        count_fields = ("sand_source_supported_cells", "sand_provider_nodata_cells", "sand_outside_acquired_tiles_cells")
+        counts = bundle.get("soil_coverage", {})
+        for code, field in enumerate(count_fields, start=1):
+            if counts.get(field) != int(np.count_nonzero(coverage[2,valid] == code)):
+                raise ValueError(f"Soil manifest coverage count disagrees with raster: {field}")
     provenance = {"mode": "spatial", "scenario": scenario, "missing_soil": missing_soil, "parameter_manifest": {
         "path": path.relative_to(root).as_posix(), "sha256": checksum(path)}, **bundle}
     rain_limited = (support[idx] == 0) if missing_soil == "rainfall-limit" else None

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import unittest
+import pytest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -17,10 +18,48 @@ from build_drainage_network import (
     VALIDATION_PATH,
     build_network,
     load_json,
+    validate_collections,
+    dimension_metres,
 )
 
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_section_units():
+    assert dimension_metres("900 mm") == 0.9
+    assert dimension_metres("1.2 m") == 1.2
+    assert dimension_metres("900") is None
+    assert dimension_metres("1,2") is None
+
+
+@pytest.mark.parametrize("error", ["duplicate_node", "duplicate_link", "crs", "geometry", "wrong_endpoint",
+                                   "reference", "zero_length", "metric_length", "nonfinite", "invert", "diameter"])
+def test_reject_invalid_swmm_network(error):
+    nodes, links = load_json(NODES_GEOJSON), load_json(LINKS_GEOJSON)
+    first = links["features"][0]
+    props = first["properties"]
+    if error.startswith("duplicate"):
+        collection = nodes if error == "duplicate_node" else links
+        collection["features"].append(collection["features"][0])
+    elif error == "crs":
+        links["crs"]["properties"]["name"] = "EPSG:32643"
+    elif error == "geometry":
+        first["geometry"]["type"] = "Polygon"
+    elif error == "wrong_endpoint":
+        first["geometry"]["coordinates"].reverse()
+    elif error == "reference":
+        props["to_node"] = "missing"
+    elif error in ("zero_length", "metric_length"):
+        props["length_m"] = 0 if error == "zero_length" else 45.5
+    elif error == "nonfinite":
+        first["geometry"]["coordinates"][0][0] = float("nan")
+    elif error == "invert":
+        nodes["features"][0]["properties"]["invert_elevation_m"] = 10000
+    else:
+        props["diameter_m"] = -1
+    with pytest.raises(ValueError, match="network|geometry|collection"):
+        validate_collections(load_json(ROOT/"config/study_area.json"), nodes, links)
 
 
 class DrainageNetworkTests(unittest.TestCase):

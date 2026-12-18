@@ -1,4 +1,33 @@
-# P7 Flood Inundation Mapping & Street-Level Impact
+# P7 flood evaluation
+
+## Run-backed event evaluation
+
+From the repository root, evaluate a successful P3 or P6 run by UUID. The generator publishes a fresh P7 directory under `data/runs/<P7 UUID>/inundation/`. An optional `--config <path>` selects a different threshold configuration. The verifier takes the **output** UUID. [Phase 3 results and reproduction commands](phase-3-task-3.7.md)
+
+```powershell
+python scripts/data/generate_inundation.py --source-run $sourceRun
+python scripts/data/verify_inundation.py $p7Run
+```
+
+The source manifest attests the summary, validation, terrain, depth series and event maximum. For P6 it also identifies the P3 parent and surface-storage ledger. A failed hydraulic source is ineligible. The provenance records P3-only, verified-only P6 or provisional P6, the source rainfall, hydraulic continuity and reported nonconvergence where applicable. For zero-inlet P6 the generator checks every frame, including terminal settlement, against the corresponding P3 surface.
+
+Run-backed products retain the **whole valid source grid**, including its processing buffer. Every raster retains the source CRS, affine, extent and mask. Extent and hotspot vectors use WGS 84 coordinates. Areas use the projected cell area. The threshold comparison is inclusive. The default 0.05 m threshold and the shallow, moderate and deep classes are provisional. A hotspot is a connected patch of cells whose event maximum reaches the configured deep threshold, currently 0.30 m.
+
+| Product under the run directory | Interpretation |
+|---|---|
+| `rasters/depth_*.tif`, `vectors/extent_*.geojson` | Simulated depth and inundated footprint at each saved state. |
+| `rasters/max_depth.tif`, `rasters/max_extent.tif`, `vectors/max_extent.geojson` | Cellwise maximum and union of cells ever reaching the threshold. |
+| `rasters/max_risk_class.tif`, `vectors/hotspots.geojson` | Peak depth classes and deep-cell groups. These describe modeled depth. |
+| `rasters/duration.tif` | Total seconds represented by wet interval states. Valid dry cells have duration zero. |
+| `rasters/first_exceedance.tif` | First saved wet sample, in seconds relative to event start. Valid cells that never reached the threshold contain −1. Outside-domain cells retain NoData. |
+| `metrics/inundation_timeseries.csv` | Sample time, represented interval start and duration, wet area, peak depth, raster-integrated storage and source ledger storage. |
+| `metrics/p7_summary.json`, `metrics/p7_validation.json`, `metadata/p7_provenance.json` | Event statistics, numerical checks, source lineage and output references. |
+
+Each 300 s runoff interval contributes its sampled wet/dry state once. P3 historical frames use interval-end labels. P3 synthetic frames and P6 exchange frames use opening labels. P6 also saves the final settlement with a represented duration of zero. A cell can therefore first exceed the threshold in terminal settlement and have zero estimated wet duration. The first-sample raster reports the published sample clock. Crossing times and within-interval fluctuations remain unresolved. P6's arbitrary 2000 epoch supplies an engine clock for historical relative time.
+
+## Archived Phase 1 fixture
+
+The sections below describe the archived, bbox-masked P6 and street-impact fixture. The existing API reads the fixed archive. Running the generator without a source UUID selects the legacy fixture and writes its replay into a new run directory.
 
 ## Scope
 
@@ -87,7 +116,7 @@ drainage transfer, mapped return, unmapped overflow, final surface storage,
 final drainage storage, and the P6 unexplained residual. These are explicitly
 marked as inherited P6 balance values.
 
-## Reproducible command
+## Legacy fixture command
 
 From the repository root:
 
@@ -96,10 +125,7 @@ python scripts/data/generate_inundation.py
 python -m unittest scripts.data.test_inundation
 ```
 
-The P7 generator is offline and has no live-service dependency. Generated
-products are placed under `data/inundation/`; the directory is ignored as
-generated data while the configuration, script, tests, and documentation are
-tracked.
+The earlier fixed-path products remain under `data/inundation/`. New executions are identified by their manifests under `data/runs/`.
 
 ## Limitations
 

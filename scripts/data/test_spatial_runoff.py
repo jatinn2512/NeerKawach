@@ -132,6 +132,8 @@ def fixture_bundle(root, error, template=None):
     write("soil_support",SCENARIOS,"1",[1,1,1])
     write("soil_coverage",["sand_geometric_coverage","sand_property_support","infiltration_provenance_code"],"1",[1,1,1])
     bundle = {"assumptions":cfg,"version":"bellandur-fractional-rainfall-excess-v2","source_dem":ref(dem),
+              "soil_coverage":{"sand_source_supported_cells":int(valid.sum()), "sand_provider_nodata_cells":0,
+                               "sand_outside_acquired_tiles_cells":0},
               "sources":{"soil":ref(raw)},"raw_tiles":{"soil":[ref(raw)]},"products":products,
               "config":ref(root/"config.json"),"osm":ref(raw)}
     manifest = root/"manifest.json"
@@ -154,6 +156,25 @@ def test_registered_parameter_bundle(tmp_path, error):
         assert record["scenario"] == "high_capacity" and record["raw_tiles"]["soil"][0]["sha256"] == checksum(tmp_path/"raw.bin")
 
 
+@pytest.mark.parametrize("geometric,code", [(1, 2), (0, 3)])
+def test_unknown_soil_loads_with_explicit_provenance(tmp_path, geometric, code):
+    manifest, dem = fixture_bundle(tmp_path, None)
+    bundle = json.loads(manifest.read_text())
+    bundle["soil_coverage"].update(sand_source_supported_cells=0, sand_provider_nodata_cells=geometric,
+                                   sand_outside_acquired_tiles_cells=1-geometric)
+    for name, values in (("infiltration", [0]*3), ("soil_support", [0]*3),
+                         ("soil_coverage", [geometric, 0, code])):
+        path = tmp_path/(name+".tif")
+        with rasterio.open(path, "r+") as ds:
+            data = ds.read()
+            data[:,0,0] = values
+            ds.write(data)
+        bundle["products"][name]["sha256"] = checksum(path)
+    manifest.write_text(json.dumps(bundle))
+    model, _ = load_parameters(tmp_path, manifest, dem, missing_soil="rainfall-limit")
+    assert model.rain_limited[0,0] and model.capacity_mm_h[0,0] == 0
+
+
 def test_unknown_soil_provenance_cannot_be_loaded_as_supported(tmp_path):
     manifest, dem = fixture_bundle(tmp_path, None)
     bundle = json.loads(manifest.read_text())
@@ -168,39 +189,47 @@ def test_unknown_soil_provenance_cannot_be_loaded_as_supported(tmp_path):
 
 
 @pytest.mark.parametrize("historical", [False, True])
-def test_spatial_runner_inputs_and_manifests(archive, tmp_path, monkeypatch, historical):
+def test_spatial_runner_inputs_and_manifests(request, tmp_path, monkeypatch, historical):
     # Use a known all-pervious surface with three distinct capacities. Both runners
     # must charge the selected 3 mm/h band and publish the same parameter hashes.
-    bundle_dir = archive/tmp_path.name
+    if historical:
+        root = request.getfixturevalue("archive")
+    else:
+        root = tmp_path/"synthetic_repo"
+        for name in ("config/study_area.json", "config/surface_routing.json",
+                     "data/surface_routing/input/dem_working.tif"):
+            (root/name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT/name, root/name)
+    bundle_dir = root/tmp_path.name
     bundle_dir.mkdir()
-    manifest, _ = fixture_bundle(bundle_dir, None, archive/"data/surface_routing/input/dem_working.tif")
+    manifest, _ = fixture_bundle(bundle_dir, None, root/"data/surface_routing/input/dem_working.tif")
     bundle = json.loads(manifest.read_text())
     for ref in [bundle["source_dem"], bundle["config"], bundle["osm"], *bundle["sources"].values(),
                 *bundle["products"].values(), *bundle["raw_tiles"]["soil"]]:
-        ref["path"] = (bundle_dir/ref["path"]).relative_to(archive).as_posix()
+        ref["path"] = (bundle_dir/ref["path"]).relative_to(root).as_posix()
     manifest.write_text(json.dumps(bundle))
-    runner_root(monkeypatch,archive)
+    runner_root(monkeypatch,root)
     args = argparse.Namespace(surface_parameters=manifest, soil_scenario="high_capacity", rainfall=None,
                               rainfall_timestep_seconds=None, temporal_manifest=None,event=None)
     if historical:
-        args.temporal_manifest, args.event = archive/BUNDLE, EVENT
+        args.temporal_manifest, args.event = root/BUNDLE, EVENT
     else:
-        inputs = {k:archive/p.relative_to(ROOT) for k,p in runner.P2_INPUTS.items()}
+        inputs = {k:root/p.relative_to(ROOT) for k,p in runner.P2_INPUTS.items()}
         for p in [*runner.P2_INPUTS.values(), ROOT/"data/surface_routing/tests/synthetic_rainfall.json"]:
-            dest = archive/p.relative_to(ROOT)
+            dest = root/p.relative_to(ROOT)
             dest.parent.mkdir(exist_ok=True,parents=True)
             if not dest.exists():
                 shutil.copyfile(p,dest)
         monkeypatch.setattr(runner,"P2_INPUTS",inputs)
     summary = runner.run(args)
-    record = json.loads((archive/"data/runs"/summary["run_id"]/"manifest.json").read_text())
+    record = json.loads((root/"data/runs"/summary["run_id"]/"manifest.json").read_text())
     assert record["surface_parameterization"]["parameter_manifest"]["sha256"] == checksum(manifest)
     assert record["surface_parameterization"]["scenario"] == "high_capacity"
     assert summary["total_coefficient_loss_m3"] == 0 and summary["steps"] == (228 if historical else 12)
     if historical:
-        with rasterio.open(archive/summary["rainfall"]["allocated_raster"]) as ds:
+        with rasterio.open(root/summary["rainfall"]["allocated_raster"]) as ds:
             expected = sum(np.nansum(np.minimum(ds.read(band), .25))*.9 for band in ds.indexes)
     else:
-        fixture = json.loads((archive/"data/surface_routing/tests/synthetic_rainfall.json").read_text())
+        fixture = json.loads((root/"data/surface_routing/tests/synthetic_rainfall.json").read_text())
         expected = sum(min(row["rainfall_mm"],.25) for row in fixture["records"])*.9*8914
     assert summary["total_infiltration_loss_m3"] == pytest.approx(expected,rel=0,abs=1e-7)

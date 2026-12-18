@@ -17,6 +17,7 @@
     "source": "model_assumption",
     "rationale": "P4 does not provide surveyed underground hydraulic attributes. These values make a small executable engineering prototype and are not BBMP measurements.",
     "invert_offset_below_ground_m": 1.0,
+    "benchmark_outfall_candidate_id": "drn_n_00033",
     "conduit_shape": "CIRCULAR",
     "conduit_diameter_m": 1.0,
     "conduit_roughness_manning_n": 0.013,

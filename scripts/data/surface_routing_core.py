@@ -201,6 +201,7 @@ def simulate(
     dx_m: float = 30.0,
     dy_m: float = 30.0,
     spatial_runoff=None,
+    write_excess=None,
 ) -> SimulationResult:
     """Run a deterministic conservative time-stepped surface-water simulation."""
     params.validate()
@@ -239,6 +240,8 @@ def simulate(
         infiltration = (spatial_runoff.infiltration(rainfall, params.timestep_seconds)
                         if spatial_runoff is not None else np.minimum(effective_runoff, infiltration_limit_m))
         surface_input = effective_runoff - infiltration
+        if write_excess is not None:
+            write_excess(index, step.timestamp, surface_input)
         depth += surface_input
         depth[~valid] = 0.0
         infiltration_volume = float(np.sum(infiltration * cell_area_m2))
