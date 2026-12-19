@@ -23,6 +23,7 @@ import rasterio
 from rasterio.transform import rowcol
 from rasterio.warp import transform as project_points
 
+from component_continuity import ComponentContinuity
 from coupling_inputs import interval_clock, interval_excess, load_json, resolve
 from surface_routing_core import MassBalanceError, RoutingParameters, route_step
 from run_manifest import file_record, record_period, simulation_run, validation_results
@@ -32,7 +33,8 @@ from water_budget import budget, exchange_budget, exchange_steps, funded_rate, s
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG_PATH = ROOT / "config" / "coupling_model.json"
 ROUTING_CONFIG_PATH = ROOT / "config" / "surface_routing.json"
-SCRIPT_VERSION = "p6-coupling-2.0"
+PRODUCTION_PATH = ROOT / "config" / "coupling_production.json"
+SCRIPT_VERSION = "p6-coupling-2.2"
 MAPPING_MODES = ("verified-only", "provisional-benchmark")
 
 
@@ -390,30 +392,39 @@ def set_generated_inflows(nodes, candidate_rates: dict[str, float], candidate_no
 
 
 
-def run_coupling(p3_run, p5_run, mode=None, solver_profile="p5") -> dict:
+def run_coupling(p3_run, p5_run=None, mode=None, solver_profile=None) -> dict:
     run_id = str(uuid4())
     folder = ROOT / "data/runs" / run_id / "coupling"
-    with simulation_run(ROOT, "P6", [], [folder], [CONFIG_PATH, ROUTING_CONFIG_PATH], run_id=run_id) as manifest:
+    with simulation_run(ROOT, "P6", [], [folder], [CONFIG_PATH, ROUTING_CONFIG_PATH, PRODUCTION_PATH], run_id=run_id) as manifest:
+        production = manifest["configuration"]["coupling_production"]
+        default_mode = manifest["configuration"]["coupling_model"]["default_mapping_mode"]
+        if production["mapping_mode"] != "verified-only" or default_mode != "verified-only":
+            raise ValueError("Provisional transfers require explicit selection")
+        if p5_run is None:
+            p5_run = production["p5_run"]
+        if solver_profile is None:
+            solver_profile = production["solver_profile"]
         if mode is None:
-            mode = manifest["configuration"]["coupling_model"]["default_mapping_mode"]
+            mode = production["mapping_mode"]
         manifest["configuration"].update(p3_run=p3_run, p5_run=p5_run, mapping_mode=mode, solver_profile=solver_profile)
         paths = resolve(ROOT, p3_run, p5_run)
         manifest["inputs"].extend(file_record(ROOT, path) for path in paths.values())
         manifest["configuration"]["p4_run"] = paths["nodes"].parents[1].name
-        result = _run_coupling(run_id, folder, paths, mode, solver_profile)
+        result = _run_coupling(run_id, folder, paths, mode, solver_profile, production)
         summary = result["summary"]
         record_period(manifest, [summary["simulation_start"], summary["simulation_end"]], 0)
         manifest["configuration"]["clock"] = summary["clock"]
         if summary["rainfall"]["historical"]:
             manifest["engine_start"], manifest["engine_end"] = manifest["simulation_start"], manifest["simulation_end"]
             manifest["simulation_start"] = manifest["simulation_end"] = None
+        manifest["hydraulic_qualification"] = summary["hydraulic_qualification"]
         checks = result["validation"]
         validation_results(manifest, {k: v for k, v in checks.items() if isinstance(v, bool)})
         manifest["raw_global_closure"] = checks["strict_global_volume_diagnostic"]
         return result
 
 
-def _run_coupling(run_id, folder, paths, mode, solver_profile) -> dict:
+def _run_coupling(run_id, folder, paths, mode, solver_profile, production) -> dict:
     from pyswmm import Links, Nodes, Output, Simulation, SystemStats
     from swmm.toolkit.shared_enum import LinkAttribute
     from swmm.toolkit import solver
@@ -440,6 +451,8 @@ def _run_coupling(run_id, folder, paths, mode, solver_profile) -> dict:
     report_step = float(routing_config["timestep_seconds"])
     hydraulic_step = float(config["drainage_model"]["observation_interval_seconds"])
     native_step = load_json(paths["p5_manifest"])["configuration"]["effective_routing_step_seconds"]
+    if paths["model"].parents[1].name == production["p5_run"] and native_step != production["routing_step_seconds"]:
+        raise ValueError("Pinned P5 routing step differs from the production configuration")
     if native_step <= 0 or hydraulic_step % native_step or report_step % hydraulic_step:
         raise ValueError("P5 routing, observation and coupling steps must align")
     simulation_start, historical = interval_clock(p3_summary, report_step)
@@ -490,6 +503,11 @@ def _run_coupling(run_id, folder, paths, mode, solver_profile) -> dict:
             if duration_ms != len(rainfall_records) * exchange_ms or exchange_ms % sample_ms:
                 raise ValueError("Hydraulic observations, forcing and exchange clocks disagree")
             nodes = {n: Nodes(sim)[n] for n in node_ids}
+            # A failed routing step can increment several native node counters.
+            # Count each such step once, before advancing to the next step.
+            node_indices = range(len(Nodes(sim)))
+            previous_failures = sum(solver.node_get_stats(i).nonConvergedCount for i in node_indices)
+            failed_step_ends_ms = []
             links = {k: Links(sim)[k] for k in link_ids}
             stats = SystemStats(sim)
             initial_drain_storage = sum(n.volume for n in nodes.values()) + sum(k.volume for k in links.values())
@@ -500,6 +518,9 @@ def _run_coupling(run_id, folder, paths, mode, solver_profile) -> dict:
                         + sum(measured(links[k].volume) for k in c["link_ids"]) for c in components}
 
             initial_by_component = component_storage()
+            limits = config["validation"]
+            component_trace = ComponentContinuity(components, initial_by_component, assessment["outfall_candidate"],
+                limits["mass_balance_tolerance_m3"], limits["solver_continuity_limit_percent"])
             previous_flood = {n: measured(node.flooding) for n, node in nodes.items()}
             previous_admission = {n: measured(node.statistics["lateral_infow_vol"]) for n, node in nodes.items()}
             sample_flood = dict.fromkeys(node_ids, 0.0)
@@ -534,6 +555,10 @@ def _run_coupling(run_id, folder, paths, mode, solver_profile) -> dict:
                 dt = (next_ms - elapsed_ms) / 1000.0
                 step_lengths.append(dt)
                 elapsed_ms = next_ms
+                failures = sum(solver.node_get_stats(i).nonConvergedCount for i in node_indices)
+                if failures > previous_failures:
+                    failed_step_ends_ms.append(elapsed_ms)
+                previous_failures = failures
                 for n, node in nodes.items():
                     flow = measured(node.flooding)
                     sample_flood[n] += (previous_flood[n] + flow) * 0.5 * dt
@@ -559,6 +584,8 @@ def _run_coupling(run_id, folder, paths, mode, solver_profile) -> dict:
                                           volume_m3=measured(link.volume)))
                 if elapsed_ms % exchange_ms:
                     continue
+                component_trace.record(current, interval_admission, interval_flood, component_storage(),
+                                       measured(stats.routing_stats["outflow"]))
                 returned = {}
                 funded_balances = reserves.copy()
                 for n in node_ids:
@@ -655,7 +682,10 @@ def _run_coupling(run_id, folder, paths, mode, solver_profile) -> dict:
         component_budgets.append(dict(component_id=key, node_ids=c["node_ids"], boundary=c["boundary_type"],
             flooded_m3=flooded, outfall_m3=outflow,
             **budget(inflow, flooded + outflow, initial_by_component[key], final_by_component[key])))
+    component_path = results / "component_interval_balance.csv"
+    write_csv(component_path, component_trace.rows, list(component_trace.rows[0]))
     water_balance = {
+        "component_intervals": component_path.relative_to(ROOT).as_posix(),
         "processing_script": SCRIPT_VERSION,
         "architecture": config["architecture"],
         "hydraulic_components": component_budgets,
@@ -823,6 +853,7 @@ def _run_coupling(run_id, folder, paths, mode, solver_profile) -> dict:
             abs(actual_flooding_m3 - native["flooding"]), abs(initial_drain_storage - native_budget["initial_storage_m3"]),
             abs(actual_final_storage_m3 - native_budget["final_storage_m3"])) <= tolerance,
         "native_and_coupled_ledgers_reconcile": abs(global_residual - native_budget["residual_m3"]) <= tolerance,
+        "component_intervals_reconcile": component_trace.reconciles(component_budgets),
         "component_residuals_reconcile": abs(sum(c["residual_m3"] for c in component_budgets) - native_budget["residual_m3"]) <= tolerance,
         "each_surface_step_within_tolerance": all(abs(row["step"]["residual_m3"]) <= tolerance for row in ledger),
         "each_exchange_within_tolerance": all(abs(row["step"][direction]["residual_m3"]) <= tolerance
@@ -855,7 +886,30 @@ def _run_coupling(run_id, folder, paths, mode, solver_profile) -> dict:
         "outputs": {"surface_to_swmm": str(transfer_path.relative_to(ROOT)).replace("\\", "/"), "swmm_to_surface": str(overflow_path.relative_to(ROOT)).replace("\\", "/"), "summary": str(summary_path.relative_to(ROOT)).replace("\\", "/"), "water_balance": str(balance_path.relative_to(ROOT)).replace("\\", "/")},
         "limitations": ["P4 connection candidates are terrain-inferred and not surveyed inlets.", "Transfer capacity is a configurable model assumption, not a municipal capacity.", "The derived coupling SWMM input disables rainfall and uses generated inflows from P3 surface excess.", "SWMM flooding without a mapped P4 surface connection is recorded but not placed on the surface.", "P5 node depth is not interpreted as surface flood depth."],
     }
+    selected = (mode == production["mapping_mode"] == "verified-only"
+                and summary["p5_run_id"] == production["p5_run"]
+                and solver_profile == production["solver_profile"])
+    unresolved = sorted(component_trace.unresolved)
+    nonconvergence = summary["numerical_diagnostics"]["nonconverging_steps_percent"]
+    failed_steps = len(failed_step_ends_ms)
+    failure_percent = 100 * failed_steps / len(step_lengths)
+    summary["numerical_diagnostics"].update(hydraulic_steps=len(step_lengths),
+        nonconverging_steps=failed_steps, nonconverging_steps_percent_unrounded=failure_percent,
+        nonconverging_step_ends_ms=failed_step_ends_ms)
+    validation["nonconverging_step_count_matches_report"] = abs(failure_percent - nonconvergence) <= 0.0050001
+    local_pass = not unresolved and not component_trace.interval_exceedances
+    if selected:
+        validation["production_hydraulics_within_limits"] = local_pass and failed_steps == 0
+        validation["within_verified_zero_transfer_envelope"] = (
+            not candidates and net_capture == 0 and total_returned == 0)
     validation["test_status"] = "PASS" if all(v for v in validation.values() if isinstance(v, bool)) else "FAIL"
+    summary["hydraulic_qualification"] = {
+        "use": ("production" if validation["test_status"] == "PASS" else "rejected") if selected else "diagnostic_only",
+        "local_continuity_exceedances": unresolved, "reported_nonconverging_steps_percent": nonconvergence,
+        "interval_continuity_exceedances": sorted(component_trace.interval_exceedances),
+        "component_continuity_pass": local_pass,
+        "aggregate_continuity_pass": validation["native_solver_continuity_within_limit"],
+        "field_validated": False}
     summary.update(run_id=run_id, validation_status=validation["test_status"], p3_run_id=p3_summary.get("run_id"))
     summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     balance_path.write_text(json.dumps(water_balance, indent=2) + "\n", encoding="utf-8")
@@ -866,9 +920,9 @@ def _run_coupling(run_id, folder, paths, mode, solver_profile) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--p3-run", required=True)
-    parser.add_argument("--p5-run", required=True)
+    parser.add_argument("--p5-run", help="Defaults to the validated P5 run in coupling_production.json")
     parser.add_argument("--mapping-mode", choices=MAPPING_MODES)
-    parser.add_argument("--solver-profile", choices=load_json(CONFIG_PATH)["drainage_model"]["solver_profiles"], default="p5")
+    parser.add_argument("--solver-profile", choices=load_json(CONFIG_PATH)["drainage_model"]["solver_profiles"])
     args = parser.parse_args()
     result = run_coupling(args.p3_run, args.p5_run, args.mapping_mode, args.solver_profile)
     print(json.dumps(result["summary"], indent=2))
