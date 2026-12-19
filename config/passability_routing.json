@@ -1,0 +1,7 @@
+{
+  "restricted_policy": "penalize",
+  "restricted_penalty_factor": 10.0,
+  "unknown_policy": "exclude",
+  "unknown_cost_multiplier": 11.0,
+  "basis": "Provisional distance-cost policy. The restricted penalty factor follows config/routing.json. The opt-in unknown multiplier is one plus the default penalty factor."
+}

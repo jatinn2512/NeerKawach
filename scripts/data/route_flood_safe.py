@@ -291,52 +291,12 @@ def classify_depth(depth_m: float | None, config: dict[str, Any]) -> str:
     return "closed"
 
 
-class RoutingEngine:
-    def __init__(self, config: dict[str, Any], study_area: dict[str, Any], graph: RoadGraph, impacts: P7Impacts):
+class DirectedRouter:
+    def __init__(self, config, study_area, graph, timestamps):
         self.config = config
         self.study_area = study_area
         self.graph = graph
-        self.impacts = impacts
-        self.p7_by_road = impacts.summary_by_road
-        self.road_ids = {edge.road_id for edge in graph.edges.values()}
-
-    def validate_join(self) -> dict[str, Any]:
-        graph_road_ids = sorted(self.road_ids)
-        p7_road_ids = set(self.p7_by_road)
-        missing_summary = sorted(set(graph_road_ids) - p7_road_ids)
-        timeseries_roads = {road_id for road_id, _ in self.impacts.by_key}
-        missing_timeseries = sorted(set(graph_road_ids) - timeseries_roads)
-        return {
-            "graph_edge_count": len(self.graph.edges),
-            "graph_node_count": len(self.graph.nodes),
-            "graph_road_id_count": len(graph_road_ids),
-            "p7_summary_road_count": len(p7_road_ids),
-            "p7_timeseries_road_count": len(timeseries_roads),
-            "missing_summary_road_ids": missing_summary,
-            "missing_timeseries_road_ids": missing_timeseries,
-            "complete_for_graph": not missing_summary and not missing_timeseries,
-        }
-
-    def impact_for(self, edge: Edge, timestamp: str) -> Impact | None:
-        return self.impacts.by_key.get((edge.road_id, timestamp))
-
-    def edge_state(self, edge: Edge, timestamp: str) -> str:
-        impact = self.impact_for(edge, timestamp)
-        return classify_depth(impact.depth_m if impact else None, self.config)
-
-    def edge_cost(self, edge: Edge, timestamp: str, flood_aware: bool) -> float | None:
-        if not flood_aware:
-            return edge.length_m
-        impact = self.impact_for(edge, timestamp)
-        state = classify_depth(impact.depth_m if impact else None, self.config)
-        if state in {"closed", "data_unavailable"}:
-            return None
-        if state == "normal":
-            return edge.length_m
-        depth = float(impact.depth_m)
-        closure = float(self.config["closure_threshold_m"])
-        penalty = float(self.config["flood_penalty_factor"])
-        return edge.length_m * (1.0 + penalty * depth / closure)
+        self.timestamps = timestamps
 
     def snap_point(self, point: tuple[float, float]) -> tuple[str, float]:
         nearest = min(self.graph.nodes, key=lambda node_id: (haversine_m(point, self.graph.nodes[node_id]), node_id))
@@ -376,44 +336,9 @@ class RoutingEngine:
         path.reverse()
         return path
 
-    def _path_metrics(self, path: list[str] | None, timestamp: str, flood_aware: bool) -> dict[str, Any]:
-        if path is None:
-            return {"edge_ids": [], "distance_m": None, "route_cost": None, "maximum_depth_m": None, "affected_segments": [], "closed_segments": [], "data_unavailable_segments": []}
-        depths: list[float] = []
-        affected: list[str] = []
-        closed: list[str] = []
-        unavailable: list[str] = []
-        cost = 0.0
-        distance = 0.0
-        for edge_id in path:
-            edge = self.graph.edges[edge_id]
-            impact = self.impact_for(edge, timestamp)
-            state = classify_depth(impact.depth_m if impact else None, self.config)
-            edge_cost = self.edge_cost(edge, timestamp, flood_aware)
-            if edge_cost is not None:
-                cost += edge_cost
-            distance += edge.length_m
-            if impact and impact.depth_m is not None:
-                depths.append(impact.depth_m)
-            if state in {"flooded_traversable", "closed"}:
-                affected.append(edge_id)
-            if state == "closed":
-                closed.append(edge_id)
-            if state == "data_unavailable":
-                unavailable.append(edge_id)
-        return {
-            "edge_ids": path,
-            "distance_m": distance,
-            "route_cost": cost,
-            "maximum_depth_m": max(depths) if depths else None,
-            "affected_segments": affected,
-            "closed_segments": closed,
-            "data_unavailable_segments": unavailable,
-        }
-
     def route(self, origin: tuple[float, float], destination: tuple[float, float], timestamp: str) -> dict[str, Any]:
-        if timestamp not in self.impacts.timestamps:
-            raise ValueError(f"Timestamp is not present in P7 road-impact time series: {timestamp}")
+        if timestamp not in self.timestamps:
+            raise ValueError(f"Timestamp is not present in the selected assessment: {timestamp}")
         origin_node, origin_snap_m = self.snap_point(origin)
         destination_node, destination_snap_m = self.snap_point(destination)
         baseline_path = self._shortest_path(origin_node, destination_node, timestamp, False)
@@ -491,6 +416,87 @@ class RoutingEngine:
         }
 
 
+class RoutingEngine(DirectedRouter):
+    def __init__(self, config: dict[str, Any], study_area: dict[str, Any], graph: RoadGraph, impacts: P7Impacts):
+        super().__init__(config, study_area, graph, impacts.timestamps)
+        self.impacts = impacts
+        self.p7_by_road = impacts.summary_by_road
+        self.road_ids = {edge.road_id for edge in graph.edges.values()}
+
+    def validate_join(self) -> dict[str, Any]:
+        graph_road_ids = sorted(self.road_ids)
+        p7_road_ids = set(self.p7_by_road)
+        missing_summary = sorted(set(graph_road_ids) - p7_road_ids)
+        timeseries_roads = {road_id for road_id, _ in self.impacts.by_key}
+        missing_timeseries = sorted(set(graph_road_ids) - timeseries_roads)
+        return {
+            "graph_edge_count": len(self.graph.edges),
+            "graph_node_count": len(self.graph.nodes),
+            "graph_road_id_count": len(graph_road_ids),
+            "p7_summary_road_count": len(p7_road_ids),
+            "p7_timeseries_road_count": len(timeseries_roads),
+            "missing_summary_road_ids": missing_summary,
+            "missing_timeseries_road_ids": missing_timeseries,
+            "complete_for_graph": not missing_summary and not missing_timeseries,
+        }
+
+    def impact_for(self, edge: Edge, timestamp: str) -> Impact | None:
+        return self.impacts.by_key.get((edge.road_id, timestamp))
+
+    def edge_state(self, edge: Edge, timestamp: str) -> str:
+        impact = self.impact_for(edge, timestamp)
+        return classify_depth(impact.depth_m if impact else None, self.config)
+
+    def edge_cost(self, edge: Edge, timestamp: str, flood_aware: bool) -> float | None:
+        if not flood_aware:
+            return edge.length_m
+        impact = self.impact_for(edge, timestamp)
+        state = classify_depth(impact.depth_m if impact else None, self.config)
+        if state in {"closed", "data_unavailable"}:
+            return None
+        if state == "normal":
+            return edge.length_m
+        depth = float(impact.depth_m)
+        closure = float(self.config["closure_threshold_m"])
+        penalty = float(self.config["flood_penalty_factor"])
+        return edge.length_m * (1.0 + penalty * depth / closure)
+
+    def _path_metrics(self, path: list[str] | None, timestamp: str, flood_aware: bool) -> dict[str, Any]:
+        if path is None:
+            return {"edge_ids": [], "distance_m": None, "route_cost": None, "maximum_depth_m": None, "affected_segments": [], "closed_segments": [], "data_unavailable_segments": []}
+        depths: list[float] = []
+        affected: list[str] = []
+        closed: list[str] = []
+        unavailable: list[str] = []
+        cost = 0.0
+        distance = 0.0
+        for edge_id in path:
+            edge = self.graph.edges[edge_id]
+            impact = self.impact_for(edge, timestamp)
+            state = classify_depth(impact.depth_m if impact else None, self.config)
+            edge_cost = self.edge_cost(edge, timestamp, flood_aware)
+            if edge_cost is not None:
+                cost += edge_cost
+            distance += edge.length_m
+            if impact and impact.depth_m is not None:
+                depths.append(impact.depth_m)
+            if state in {"flooded_traversable", "closed"}:
+                affected.append(edge_id)
+            if state == "closed":
+                closed.append(edge_id)
+            if state == "data_unavailable":
+                unavailable.append(edge_id)
+        return {
+            "edge_ids": path,
+            "distance_m": distance,
+            "route_cost": cost,
+            "maximum_depth_m": max(depths) if depths else None,
+            "affected_segments": affected,
+            "closed_segments": closed,
+            "data_unavailable_segments": unavailable,
+        }
+
+
 def create_engine() -> RoutingEngine:
     config = load_json(CONFIG_PATH)
     study_area = load_json(STUDY_AREA_PATH)
@@ -544,9 +550,21 @@ def main() -> None:
     parser.add_argument("--origin-lon", type=float, required=True)
     parser.add_argument("--destination-lat", type=float, required=True)
     parser.add_argument("--destination-lon", type=float, required=True)
-    parser.add_argument("--timestamp", required=True)
+    selection = parser.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--timestamp", help="Exact saved sample label")
+    selection.add_argument("--event-maximum", action="store_true", help="Use the Task 4.3 event envelope")
+    parser.add_argument("--passability-run", help="Route with a successful Task 4.3 run UUID")
+    parser.add_argument("--policy", type=Path, help="Task 4.4 routing policy override")
     parser.add_argument("--output-stem", default="route")
     args = parser.parse_args()
+    if args.passability_run:
+        from passability_routing import EVENT, route_run
+        run = route_run(ROOT, args.passability_run, EVENT if args.event_maximum else args.timestamp,
+                        (args.origin_lon, args.origin_lat), (args.destination_lon, args.destination_lat), args.policy)
+        print(json.dumps(dict(route_run=run, outputs=f"data/runs/{run}/route")))
+        return
+    if args.event_maximum or args.policy:
+        parser.error("--event-maximum and --policy require --passability-run")
     from run_manifest import simulation_run, validation_results
 
     def inputs():

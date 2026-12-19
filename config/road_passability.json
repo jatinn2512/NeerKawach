@@ -1,0 +1,7 @@
+{
+  "restricted_depth_m": 0.05,
+  "impassable_depth_m": 0.30,
+  "impassable_min_affected_proportion": 0.0,
+  "impassable_min_known_wet_seconds": 0.0,
+  "basis": "Provisional modeled surface-water exposure. Default depth cutoffs come from config/routing.json. Zero proportion and duration minima disable additional gates. Positive affected length uses the selected Task 4.2 inundation threshold."
+}

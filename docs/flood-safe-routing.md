@@ -1,5 +1,7 @@
 # P8 Flood-Safe Dynamic Routing
 
+The P8 CLI also accepts a Task 4.3 passability run and a saved frame or event maximum. [Segment-based passability, routing policy and benchmark results](phase-4-passability-routing.md)
+
 P8 is a downstream routing layer over the locked P1 road network and the
 validated P7 road-impact products. It does not rerun rainfall, terrain,
 surface-water, drainage, or hydraulic models.

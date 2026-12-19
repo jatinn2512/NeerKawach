@@ -1,5 +1,7 @@
 # P7 flood evaluation
 
+Phase 4 uses the published P7 depth frames and cellwise maximum to measure exposure on physical P8 road segments. [Road exposure commands, metrics and benchmark outputs](phase-4-road-exposure.md)
+
 ## Run-backed event evaluation
 
 From the repository root, evaluate a successful P3 or P6 run by UUID. The generator publishes a fresh P7 directory under `data/runs/<P7 UUID>/inundation/`. An optional `--config <path>` selects a different threshold configuration. The verifier takes the **output** UUID. [Phase 3 results and reproduction commands](phase-3-task-3.7.md)
