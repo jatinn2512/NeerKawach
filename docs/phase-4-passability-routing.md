@@ -1,5 +1,7 @@
 # Phase 4 passability and flood-aware routing
 
+See [Task 4.5 route validation and Bellandur baseline comparisons](phase-4-task-4.5.md) for the independent route verifier, multi-corridor historical/synthetic comparison matrix, and targeted regression coverage.
+
 ## Architecture
 
 ```text
